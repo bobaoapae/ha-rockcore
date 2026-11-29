@@ -1,0 +1,147 @@
+name: Build Add-on
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'rockcore-mqtt-proxy/**'
+      - 'tools/**'
+      - '.github/workflows/build.yaml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'rockcore-mqtt-proxy/**'
+      - 'tools/**'
+  release:
+    types:
+      - published
+
+env:
+  BUILD_ARGS: "--test"
+  MONITORED_FILES: "build.yaml config.yaml Dockerfile run.sh app"
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    name: Proxy and hf_at tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install test dependencies
+        run: pip install -r rockcore-mqtt-proxy/requirements-test.txt
+      - name: Proxy tests
+        working-directory: rockcore-mqtt-proxy
+        run: python -m pytest -q
+      - name: hf_at tests
+        run: python -m pytest -q tools/tests
+      - name: install.sh uninstall tests (need root)
+        run: sudo -E env "PATH=$PATH" python -m pytest -q tools/tests/test_install_uninstall.py
+
+  init:
+    runs-on: ubuntu-latest
+    name: Initialize builds
+    outputs:
+      changed_addons: ${{ steps.changed_addons.outputs.addons }}
+      changed: ${{ steps.changed_addons.outputs.changed }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find add-on directories
+        id: addons
+        uses: home-assistant/actions/helpers/find-addons@master
+
+      - name: Get changed add-ons
+        id: changed_addons
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Plain git diff instead of a third-party action. Releases, new
+          # branches and unknown bases build every add-on.
+          if [[ "$EVENT" == "pull_request" ]]; then
+            files=$(git diff --name-only "$BASE" HEAD)
+          elif [[ "$EVENT" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE" 2>/dev/null; then
+            files=$(git diff --name-only "$BEFORE" HEAD)
+          else
+            files=$(git ls-files)
+          fi
+
+          declare -a changed_addons
+          for addon in ${{ steps.addons.outputs.addons }}; do
+            for file in ${{ env.MONITORED_FILES }}; do
+              if grep -q "^$addon/$file" <<< "$files"; then
+                if [[ ! " ${changed_addons[*]} " =~ " \"$addon\", " ]]; then
+                  changed_addons+=("\"$addon\",");
+                fi
+              fi
+            done
+          done
+
+          changed=$(echo ${changed_addons[@]} | rev | cut -c 2- | rev)
+
+          if [[ -n ${changed} ]]; then
+            echo "Changed add-ons: $changed";
+            echo "changed=true" >> $GITHUB_OUTPUT;
+            echo "addons=[$changed]" >> $GITHUB_OUTPUT;
+          else
+            echo "No add-on had any monitored files changed (${{ env.MONITORED_FILES }})";
+            echo "changed=false" >> $GITHUB_OUTPUT;
+          fi
+
+  build:
+    needs: [init, tests]
+    runs-on: ubuntu-latest
+    if: needs.init.outputs.changed == 'true'
+    name: Build ${{ matrix.arch }} ${{ matrix.addon }} add-on
+    strategy:
+      matrix:
+        addon: ${{ fromJson(needs.init.outputs.changed_addons) }}
+        arch: ["aarch64", "amd64"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Get information
+        id: info
+        uses: home-assistant/actions/helpers/info@master
+        with:
+          path: "./${{ matrix.addon }}"
+
+      - name: Check if add-on should be built
+        id: check
+        run: |
+          if [[ "${{ steps.info.outputs.architectures }}" =~ ${{ matrix.arch }} ]]; then
+             echo "build_arch=true" >> $GITHUB_OUTPUT;
+           else
+             echo "${{ matrix.arch }} is not a valid arch for ${{ matrix.addon }}, skipping build";
+             echo "build_arch=false" >> $GITHUB_OUTPUT;
+          fi
+
+      - name: Login to GitHub Container Registry
+        if: steps.check.outputs.build_arch == 'true' && github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build ${{ matrix.addon }} add-on
+        if: steps.check.outputs.build_arch == 'true'
+        uses: home-assistant/builder@master
+        with:
+          args: |
+            ${{ env.BUILD_ARGS }} \
+            --${{ matrix.arch }} \
+            --target /data/${{ matrix.addon }} \
+            --image "${{ steps.info.outputs.image }}" \
+            --docker-hub "ghcr.io/${{ github.repository_owner }}" \
+            --addon
