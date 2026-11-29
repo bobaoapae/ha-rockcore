@@ -1,0 +1,14 @@
+services:
+  rockcore-mqtt-proxy:
+    build:
+      context: ../rockcore-mqtt-proxy
+      dockerfile: Dockerfile
+    container_name: rockcore-mqtt-proxy
+    network_mode: host
+    restart: always
+    env_file: .env
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
