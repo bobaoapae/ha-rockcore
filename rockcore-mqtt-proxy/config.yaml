@@ -1,0 +1,40 @@
+name: "Rockcore MQTT Proxy"
+description: "Relays Rockcore micro-inverter Wi-Fi modules to the cloud and mirrors their MQTT data to the local broker"
+version: "1.0.0"
+slug: "rockcore_mqtt_proxy"
+url: "https://github.com/bobaoapae/ha-rockcore"
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+host_network: true
+ports:
+  1884/tcp: 1884
+ports_description:
+  1884/tcp: "MQTT listener for the HF-LPT270 modules"
+services:
+  - mqtt:want
+options:
+  listen_port: 1884
+  upstream_host: "www.bra-mq.rc-ess.com"
+  upstream_port: 1883
+  mqtt_host: ""
+  mqtt_port: 1883
+  mqtt_user: ""
+  mqtt_password: ""
+  force_local: ""
+  allowed_ips: ""
+  log_level: "info"
+schema:
+  listen_port: port
+  upstream_host: str
+  upstream_port: port
+  mqtt_host: str?
+  mqtt_port: port
+  mqtt_user: str?
+  mqtt_password: password?
+  force_local: str?
+  allowed_ips: str?
+  log_level: list(debug|info|warning|error)
