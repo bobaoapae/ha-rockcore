@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -28,8 +28,29 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
+from .const import LOCAL_FAST_MAX_AGE, LOCAL_SLOW_MAX_AGE, SOURCE_CLOUD, SOURCE_LOCAL
 from .coordinator import InverterData, RockcoreConfigEntry, RockcoreCoordinator, StationData
-from .entity import RockcoreInverterEntity, RockcoreStationEntity
+from .entity import (
+    RockcoreInverterEntity,
+    RockcoreLocalInverterEntity,
+    RockcoreLocalStationEntity,
+    RockcoreStationEntity,
+)
+from .local_protocol import (
+    INPUT_COUNT,
+    as_number,
+    grid_frequency,
+    input_current,
+    input_key,
+    input_voltage,
+)
+
+if TYPE_CHECKING:
+    from .local import InverterState, LocalHub
+    from .roster import RosterStation
+
+#: Sensors that come from the cloud alarm list in both modes.
+ALARM_SENSOR_KEYS: Final = frozenset({"active_alarms", "isolated_alarm_inverters", "latest_alarm"})
 
 
 def _as_float(value: Any) -> float | None:
@@ -382,7 +403,12 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the Rockcore sensors."""
-    coordinator = entry.runtime_data
+    runtime = entry.runtime_data
+    if runtime.source == SOURCE_LOCAL and runtime.hub is not None:
+        async_add_entities(_local_entities(runtime.coordinator, runtime.hub))
+        return
+
+    coordinator = runtime.coordinator
     entities: list[SensorEntity] = []
 
     for station_id, station in coordinator.data.items():
@@ -428,9 +454,12 @@ class RockcoreStationSensor(RockcoreStationEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Return the extra detail this sensor carries, if any."""
-        if self.entity_description.attrs_fn is None:
-            return None
-        return self.entity_description.attrs_fn(self.station)
+        attrs: dict[str, Any] = {}
+        if self.entity_description.attrs_fn is not None:
+            attrs.update(self.entity_description.attrs_fn(self.station))
+        if self.entity_description.key not in ALARM_SENSOR_KEYS:
+            attrs["source"] = SOURCE_CLOUD
+        return attrs or None
 
 
 class RockcoreInverterSensor(RockcoreInverterEntity, SensorEntity):
@@ -454,3 +483,327 @@ class RockcoreInverterSensor(RockcoreInverterEntity, SensorEntity):
     def native_value(self) -> Any:
         """Return the current value."""
         return self.entity_description.value_fn(self.inverter)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Tell where the reading came from."""
+        return {"source": SOURCE_CLOUD}
+
+
+# ---------------------------------------------------------------------------
+# Local source
+# ---------------------------------------------------------------------------
+
+type LocalInverterFn = Callable[["LocalHub", "InverterState", datetime], Any]
+type LocalStationFn = Callable[["LocalHub", "RosterStation", datetime], Any]
+
+
+def _kwh(watt_hours: float | None) -> float | None:
+    return None if watt_hours is None else watt_hours / 1000
+
+
+def _local_number(
+    key: str, max_age: Any, convert: Callable[[Any], Any] = as_number
+) -> LocalInverterFn:
+    def _value(hub: LocalHub, state: InverterState, now: datetime) -> Any:
+        return convert(state.value(key, max_age, now))
+
+    return _value
+
+
+def _inverter_energy(period: str | None) -> LocalInverterFn:
+    def _value(hub: LocalHub, state: InverterState, now: datetime) -> Any:
+        kwh = _kwh(hub.energy.inverter_energy(state.info.org_id, period, dt_util.as_local(now)))
+        if period is None and not kwh:
+            return None  # same guard as the cloud lifetime counter
+        return kwh
+
+    return _value
+
+
+def _station_energy(period: str | None) -> LocalStationFn:
+    def _value(hub: LocalHub, station: RosterStation, now: datetime) -> Any:
+        kwh = _kwh(hub.energy.plant_energy(station.station_id, period, dt_util.as_local(now)))
+        if period is None and not kwh:
+            return None
+        return kwh
+
+    return _value
+
+
+def _inverter_dc_power(hub: LocalHub, state: InverterState, now: datetime) -> float | None:
+    values = [
+        as_number(state.value(input_key(index, 1), LOCAL_FAST_MAX_AGE, now))
+        for index in range(1, min(state.info.pv_inputs, INPUT_COUNT) + 1)
+    ]
+    present = [value for value in values if value is not None]
+    return sum(present) if present else None
+
+
+def _pv_voltage(index: int) -> LocalInverterFn:
+    return _local_number(input_key(index, 2), LOCAL_FAST_MAX_AGE, input_voltage)
+
+
+def _pv_current(index: int) -> LocalInverterFn:
+    def _value(hub: LocalHub, state: InverterState, now: datetime) -> Any:
+        power = state.value(input_key(index, 1), LOCAL_FAST_MAX_AGE, now)
+        voltage = input_voltage(state.value(input_key(index, 2), LOCAL_FAST_MAX_AGE, now))
+        return input_current(power, voltage)
+
+    return _value
+
+
+def _pv_energy(index: int) -> LocalInverterFn:
+    def _value(hub: LocalHub, state: InverterState, now: datetime) -> Any:
+        kwh = _kwh(hub.energy.input_energy(state.info.org_id, index))
+        return kwh or None
+
+    return _value
+
+
+def _sum_inverters(fn: LocalInverterFn) -> LocalStationFn:
+    def _value(hub: LocalHub, station: RosterStation, now: datetime) -> Any:
+        values = [
+            fn(hub, hub.inverters[inv.org_id], now)
+            for inv in station.inverters
+            if inv.org_id in hub.inverters
+        ]
+        present = [value for value in values if value is not None]
+        return sum(present) if present else None
+
+    return _value
+
+
+_station_power = _sum_inverters(_local_number("p5", LOCAL_SLOW_MAX_AGE))
+
+
+def _station_last_seen(hub: LocalHub, station: RosterStation) -> float | None:
+    values = [
+        seen for inv in station.inverters if (seen := hub.last_seen(inv.org_id)) is not None
+    ]
+    return max(values) if values else None
+
+
+def _station_efficiency(hub: LocalHub, station: RosterStation, now: datetime) -> float | None:
+    power = _station_power(hub, station, now)
+    if power is None and hub.power_is_off(_station_last_seen(hub, station)):
+        power = 0.0
+    if power is None or not station.install_capacity:
+        return None
+    return power / (station.install_capacity * 1000) * 100
+
+
+def _station_co2(hub: LocalHub, station: RosterStation, now: datetime) -> float | None:
+    ratio = station.co2_kg_per_wh
+    total = hub.energy.plant_energy(station.station_id, None, now)
+    if ratio is None or not total:
+        return None
+    return total * ratio
+
+
+def _station_last_message(hub: LocalHub, station: RosterStation, now: datetime) -> datetime | None:
+    times = [
+        hub.inverters[inv.org_id].last_message
+        for inv in station.inverters
+        if inv.org_id in hub.inverters
+    ]
+    present = [when for when in times if when is not None]
+    return max(present) if present else None
+
+
+@dataclass(frozen=True, kw_only=True)
+class LocalSpec[FnT]:
+    """How a sensor is computed in local mode."""
+
+    value_fn: FnT
+    #: A power reading: 0 instead of unavailable when stale after sunset.
+    zero_at_night: bool = False
+
+
+LOCAL_INVERTER_SPECS: dict[str, LocalSpec[LocalInverterFn]] = {
+    "power": LocalSpec(value_fn=_local_number("p5", LOCAL_SLOW_MAX_AGE), zero_at_night=True),
+    "energy_today": LocalSpec(value_fn=_inverter_energy("day")),
+    "energy_month": LocalSpec(value_fn=_inverter_energy("month")),
+    "energy_year": LocalSpec(value_fn=_inverter_energy("year")),
+    "energy_total": LocalSpec(value_fn=_inverter_energy(None)),
+    "grid_voltage": LocalSpec(value_fn=_local_number("p1", LOCAL_FAST_MAX_AGE)),
+    "grid_frequency": LocalSpec(value_fn=_local_number("p2", LOCAL_FAST_MAX_AGE, grid_frequency)),
+    "temperature": LocalSpec(value_fn=_local_number("p4", LOCAL_FAST_MAX_AGE)),
+    "wifi_strength": LocalSpec(value_fn=_local_number("p7", LOCAL_FAST_MAX_AGE)),
+    "last_update": LocalSpec(value_fn=lambda hub, state, now: state.last_message),
+}
+
+LOCAL_STATION_SPECS: dict[str, LocalSpec[LocalStationFn]] = {
+    "power": LocalSpec(value_fn=_station_power, zero_at_night=True),
+    "energy_today": LocalSpec(value_fn=_station_energy("day")),
+    "energy_month": LocalSpec(value_fn=_station_energy("month")),
+    "energy_year": LocalSpec(value_fn=_station_energy("year")),
+    "energy_total": LocalSpec(value_fn=_station_energy(None)),
+    "capacity": LocalSpec(value_fn=lambda hub, station, now: station.install_capacity),
+    "efficiency": LocalSpec(value_fn=_station_efficiency),
+    "co2_avoided": LocalSpec(value_fn=_station_co2),
+    "last_update": LocalSpec(value_fn=_station_last_message),
+}
+
+DC_POWER_DESCRIPTION = SensorEntityDescription(
+    key="dc_power",
+    translation_key="dc_power",
+    device_class=SensorDeviceClass.POWER,
+    native_unit_of_measurement=UnitOfPower.WATT,
+    state_class=SensorStateClass.MEASUREMENT,
+    suggested_display_precision=0,
+)
+
+LAST_LOCAL_MESSAGE_DESCRIPTION = SensorEntityDescription(
+    key="last_local_message",
+    translation_key="last_local_message",
+    device_class=SensorDeviceClass.TIMESTAMP,
+    entity_category=EntityCategory.DIAGNOSTIC,
+)
+
+
+def _pv_energy_description(index: int) -> SensorEntityDescription:
+    return SensorEntityDescription(
+        key=f"pv{index}_energy",
+        translation_key="pv_energy",
+        translation_placeholders={"index": str(index)},
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        suggested_display_precision=2,
+    )
+
+
+def _local_pv_specs(index: int) -> list[tuple[SensorEntityDescription, LocalSpec[LocalInverterFn]]]:
+    power, voltage, current = _pv_descriptions(index)
+    return [
+        (
+            power,
+            LocalSpec(
+                value_fn=_local_number(input_key(index, 1), LOCAL_FAST_MAX_AGE),
+                zero_at_night=True,
+            ),
+        ),
+        (voltage, LocalSpec(value_fn=_pv_voltage(index))),
+        (current, LocalSpec(value_fn=_pv_current(index))),
+        (_pv_energy_description(index), LocalSpec(value_fn=_pv_energy(index))),
+    ]
+
+
+def _local_entities(alarms: RockcoreCoordinator, hub: LocalHub) -> list[SensorEntity]:
+    """Entities of the local mode: local readings plus the cloud alarm sensors."""
+    entities: list[SensorEntity] = []
+    for station in hub.roster.stations:
+        for description in STATION_SENSORS:
+            if description.key in ALARM_SENSOR_KEYS:
+                entities.append(RockcoreStationSensor(alarms, station.station_id, description))
+            elif spec := LOCAL_STATION_SPECS.get(description.key):
+                entities.append(RockcoreLocalStationSensor(hub, station, description, spec))
+        entities.append(
+            RockcoreLocalStationSensor(
+                hub,
+                station,
+                DC_POWER_DESCRIPTION,
+                LocalSpec(value_fn=_sum_inverters(_inverter_dc_power), zero_at_night=True),
+            )
+        )
+        for inv in station.inverters:
+            org_id = inv.org_id
+            pairs: list[tuple[SensorEntityDescription, LocalSpec[LocalInverterFn]]] = [
+                (description, LOCAL_INVERTER_SPECS[description.key])
+                for description in INVERTER_SENSORS
+                if description.key in LOCAL_INVERTER_SPECS
+            ]
+            pairs.append(
+                (DC_POWER_DESCRIPTION, LocalSpec(value_fn=_inverter_dc_power, zero_at_night=True))
+            )
+            pairs.append(
+                (
+                    LAST_LOCAL_MESSAGE_DESCRIPTION,
+                    LocalSpec(value_fn=lambda hub, state, now: state.last_message),
+                )
+            )
+            for index in range(1, min(inv.pv_inputs, INPUT_COUNT) + 1):
+                pairs.extend(_local_pv_specs(index))
+            entities.extend(
+                RockcoreLocalInverterSensor(hub, org_id, description, spec)
+                for description, spec in pairs
+            )
+    return entities
+
+
+def _apply_spec(
+    entity: SensorEntity,
+    hub: LocalHub,
+    spec: LocalSpec[Any],
+    value: Any,
+    last_seen: float | None,
+) -> None:
+    if value is None and spec.zero_at_night and hub.power_is_off(last_seen):
+        value = 0.0
+    entity._attr_native_value = value  # noqa: SLF001
+    entity._attr_available = value is not None  # noqa: SLF001
+
+
+class RockcoreLocalStationSensor(RockcoreLocalStationEntity, SensorEntity):
+    """A plant-level sensor computed from the local readings."""
+
+    # Changes with every message; not worth a recorder row each time.
+    _unrecorded_attributes = frozenset({"proxy_status"})
+
+    def __init__(
+        self,
+        hub: LocalHub,
+        station: RosterStation,
+        description: SensorEntityDescription,
+        spec: LocalSpec[LocalStationFn],
+    ) -> None:
+        """Initialise the sensor."""
+        super().__init__(hub, station)
+        self.entity_description = description
+        self._spec = spec
+        self._attr_unique_id = f"{station.station_id}_{description.key}"
+
+    def _refresh(self) -> None:
+        value = self._spec.value_fn(self.hub, self.station, dt_util.utcnow())
+        _apply_spec(self, self.hub, self._spec, value, _station_last_seen(self.hub, self.station))
+        attrs: dict[str, Any] = {"source": SOURCE_LOCAL}
+        if self.entity_description.key == "last_update" and self.hub.proxy_status is not None:
+            attrs["proxy_status"] = self.hub.proxy_status
+        self._attr_extra_state_attributes = attrs
+
+
+class RockcoreLocalInverterSensor(RockcoreLocalInverterEntity, SensorEntity):
+    """An inverter-level sensor computed from the local readings."""
+
+    # Change with every message; not worth a recorder row each time.
+    _unrecorded_attributes = frozenset({"messages", "last_kind"})
+
+    def __init__(
+        self,
+        hub: LocalHub,
+        org_id: str,
+        description: SensorEntityDescription,
+        spec: LocalSpec[LocalInverterFn],
+    ) -> None:
+        """Initialise the sensor."""
+        super().__init__(hub, org_id)
+        self.entity_description = description
+        self._spec = spec
+        self._attr_unique_id = f"{org_id}_{description.key}"
+
+    def _refresh(self) -> None:
+        value = self._spec.value_fn(self.hub, self.state_data, dt_util.utcnow())
+        _apply_spec(
+            self, self.hub, self._spec, value, self.hub.last_seen(self.state_data.info.org_id)
+        )
+        attrs: dict[str, Any] = {"source": SOURCE_LOCAL}
+        if self.entity_description.key == "last_local_message":
+            attrs.update(
+                {
+                    "messages": self.state_data.messages,
+                    "last_kind": self.state_data.last_kind,
+                    "firmware": self.state_data.firmware,
+                }
+            )
+        self._attr_extra_state_attributes = attrs

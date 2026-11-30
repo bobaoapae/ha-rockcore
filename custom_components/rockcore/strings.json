@@ -6,7 +6,11 @@
         "description": "Sign in with the same account you use in the RC-C app.",
         "data": {
           "email": "E-mail or username",
-          "password": "Password"
+          "password": "Password",
+          "source": "Data source"
+        },
+        "data_description": {
+          "source": "Local reads the inverters through the rockcore-mqtt-proxy and the MQTT integration; the cloud is then only used for the plant list and the alarms. Cloud polls everything from the Rockcore cloud."
         }
       },
       "reauth_confirm": {
@@ -31,11 +35,21 @@
       "init": {
         "title": "Rockcore Solar options",
         "data": {
+          "source": "Data source",
           "scan_interval": "Polling interval"
         },
         "data_description": {
-          "scan_interval": "How often to poll the Rockcore cloud. The plant reports new values roughly every minute."
+          "source": "Local reads the inverters through the rockcore-mqtt-proxy and the MQTT integration; the cloud is then only used for the plant list and the alarms. Cloud polls everything from the Rockcore cloud.",
+          "scan_interval": "How often to poll the Rockcore cloud. Only used with the cloud data source; the plant reports new values roughly every minute."
         }
+      }
+    }
+  },
+  "selector": {
+    "source": {
+      "options": {
+        "local": "Local (MQTT proxy)",
+        "cloud": "Cloud"
       }
     }
   },
@@ -58,7 +72,11 @@
       "pv_voltage": { "name": "PV {index} voltage" },
       "pv_current": { "name": "PV {index} current" },
       "active_alarms": { "name": "Active alarms" },
-      "latest_alarm": { "name": "Latest alarm" }
+      "latest_alarm": { "name": "Latest alarm" },
+      "isolated_alarm_inverters": { "name": "Inverters with isolated alarms" },
+      "dc_power": { "name": "DC power" },
+      "pv_energy": { "name": "PV {index} energy" },
+      "last_local_message": { "name": "Last local message" }
     },
     "binary_sensor": {
       "online": { "name": "Online" },

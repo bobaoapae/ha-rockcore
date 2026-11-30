@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -16,8 +16,18 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
+from .const import LOCAL_FAST_MAX_AGE, SOURCE_CLOUD, SOURCE_LOCAL
 from .coordinator import InverterData, RockcoreConfigEntry, RockcoreCoordinator, StationData
-from .entity import RockcoreInverterEntity, RockcoreStationEntity
+from .entity import (
+    RockcoreInverterEntity,
+    RockcoreLocalInverterEntity,
+    RockcoreLocalStationEntity,
+    RockcoreStationEntity,
+)
+
+if TYPE_CHECKING:
+    from .local import LocalHub
+    from .roster import RosterStation
 
 
 def _as_bool(value: Any) -> bool | None:
@@ -134,8 +144,32 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the Rockcore binary sensors."""
-    coordinator = entry.runtime_data
+    runtime = entry.runtime_data
+    coordinator = runtime.coordinator
     entities: list[BinarySensorEntity] = []
+
+    if runtime.source == SOURCE_LOCAL and runtime.hub is not None:
+        hub = runtime.hub
+        online = STATION_BINARY_SENSORS[0]
+        inverter_online = INVERTER_BINARY_SENSORS[0]
+        for station in hub.roster.stations:
+            entities.append(RockcoreLocalStationOnline(hub, station, online))
+            entities.extend(
+                RockcoreStationBinarySensor(coordinator, station.station_id, description)
+                for description in STATION_BINARY_SENSORS
+                if description.key == "alarm"
+            )
+            for inv in station.inverters:
+                entities.append(RockcoreLocalInverterOnline(hub, inv.org_id, inverter_online))
+                entities.extend(
+                    RockcoreInverterBinarySensor(
+                        coordinator, station.station_id, inv.org_id, description
+                    )
+                    for description in INVERTER_BINARY_SENSORS
+                    if description.key == "alarm"
+                )
+        async_add_entities(entities)
+        return
 
     for station_id, station in coordinator.data.items():
         entities.extend(
@@ -176,7 +210,7 @@ class RockcoreStationBinarySensor(RockcoreStationEntity, BinarySensorEntity):
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Return the open alarms, when this sensor tracks them."""
         if self.entity_description.attrs_fn is None:
-            return None
+            return {"source": SOURCE_CLOUD}
         return self.entity_description.attrs_fn(self.station)
 
 
@@ -206,5 +240,42 @@ class RockcoreInverterBinarySensor(RockcoreInverterEntity, BinarySensorEntity):
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Return the open alarms, when this sensor tracks them."""
         if self.entity_description.attrs_fn is None:
-            return None
+            return {"source": SOURCE_CLOUD}
         return self.entity_description.attrs_fn(self.inverter)
+
+
+class RockcoreLocalStationOnline(RockcoreLocalStationEntity, BinarySensorEntity):
+    """On while any inverter of the plant sent a message in the last 3 minutes."""
+
+    def __init__(
+        self, hub: LocalHub, station: RosterStation, description: BinarySensorEntityDescription
+    ) -> None:
+        """Initialise the binary sensor."""
+        super().__init__(hub, station)
+        self.entity_description = description
+        self._attr_unique_id = f"{station.station_id}_{description.key}"
+        self._attr_extra_state_attributes = {"source": SOURCE_LOCAL}
+
+    def _refresh(self) -> None:
+        now = dt_util.utcnow()
+        self._attr_is_on = any(
+            self.hub.inverters[inv.org_id].fresh(LOCAL_FAST_MAX_AGE, now)
+            for inv in self.station.inverters
+            if inv.org_id in self.hub.inverters
+        )
+
+
+class RockcoreLocalInverterOnline(RockcoreLocalInverterEntity, BinarySensorEntity):
+    """On while the inverter sent a message in the last 3 minutes."""
+
+    def __init__(
+        self, hub: LocalHub, org_id: str, description: BinarySensorEntityDescription
+    ) -> None:
+        """Initialise the binary sensor."""
+        super().__init__(hub, org_id)
+        self.entity_description = description
+        self._attr_unique_id = f"{org_id}_{description.key}"
+        self._attr_extra_state_attributes = {"source": SOURCE_LOCAL}
+
+    def _refresh(self) -> None:
+        self._attr_is_on = self.state_data.fresh(LOCAL_FAST_MAX_AGE, dt_util.utcnow())

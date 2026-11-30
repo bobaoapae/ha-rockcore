@@ -20,6 +20,9 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -28,7 +31,12 @@ from homeassistant.helpers.selector import (
 from .api import RockcoreAuthError, RockcoreClient, RockcoreError
 from .const import (
     CONF_SCAN_INTERVAL,
+    CONF_SOURCE,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_SOURCE,
+    LEGACY_SOURCE,
+    SOURCE_CLOUD,
+    SOURCE_LOCAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
@@ -36,6 +44,14 @@ from .const import (
 from .coordinator import RockcoreConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
+
+SOURCE_SELECTOR = SelectSelector(
+    SelectSelectorConfig(
+        options=[SOURCE_LOCAL, SOURCE_CLOUD],
+        translation_key=CONF_SOURCE,
+        mode=SelectSelectorMode.LIST,
+    )
+)
 
 STEP_USER_SCHEMA = vol.Schema(
     {
@@ -45,6 +61,7 @@ STEP_USER_SCHEMA = vol.Schema(
         vol.Required(CONF_PASSWORD): TextSelector(
             TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="current-password")
         ),
+        vol.Required(CONF_SOURCE, default=DEFAULT_SOURCE): SOURCE_SELECTOR,
     }
 )
 
@@ -84,6 +101,7 @@ class RockcoreConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_create_entry(
                     title=client.user_name or email,
                     data={CONF_EMAIL: email, CONF_PASSWORD: password},
+                    options={CONF_SOURCE: user_input.get(CONF_SOURCE, DEFAULT_SOURCE)},
                 )
 
         return self.async_show_form(
@@ -144,19 +162,24 @@ class RockcoreOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Let the user change the polling interval."""
+        """Let the user pick the data source and the cloud polling interval."""
         if user_input is not None:
             return self.async_create_entry(
-                data={CONF_SCAN_INTERVAL: int(user_input[CONF_SCAN_INTERVAL])}
+                data={
+                    CONF_SOURCE: user_input[CONF_SOURCE],
+                    CONF_SCAN_INTERVAL: int(user_input[CONF_SCAN_INTERVAL]),
+                }
             )
 
         current = self.config_entry.options.get(
             CONF_SCAN_INTERVAL, int(DEFAULT_SCAN_INTERVAL.total_seconds())
         )
+        source = self.config_entry.options.get(CONF_SOURCE, LEGACY_SOURCE)
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
+                    vol.Required(CONF_SOURCE, default=source): SOURCE_SELECTOR,
                     vol.Required(CONF_SCAN_INTERVAL, default=current): NumberSelector(
                         NumberSelectorConfig(
                             min=MIN_SCAN_INTERVAL,

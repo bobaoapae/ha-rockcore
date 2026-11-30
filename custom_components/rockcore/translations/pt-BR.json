@@ -6,7 +6,11 @@
         "description": "Entre com a mesma conta que você usa no aplicativo RC-C.",
         "data": {
           "email": "E-mail ou usuário",
-          "password": "Senha"
+          "password": "Senha",
+          "source": "Fonte de dados"
+        },
+        "data_description": {
+          "source": "Local lê os inversores pelo rockcore-mqtt-proxy e pela integração MQTT; a nuvem passa a ser usada só para a lista da usina e os alarmes. Nuvem consulta tudo na nuvem da Rockcore."
         }
       },
       "reauth_confirm": {
@@ -31,11 +35,21 @@
       "init": {
         "title": "Opções do Rockcore Solar",
         "data": {
+          "source": "Fonte de dados",
           "scan_interval": "Intervalo de atualização"
         },
         "data_description": {
-          "scan_interval": "De quanto em quanto tempo consultar a nuvem da Rockcore. A usina publica valores novos a cada minuto, aproximadamente."
+          "source": "Local lê os inversores pelo rockcore-mqtt-proxy e pela integração MQTT; a nuvem passa a ser usada só para a lista da usina e os alarmes. Nuvem consulta tudo na nuvem da Rockcore.",
+          "scan_interval": "De quanto em quanto tempo consultar a nuvem da Rockcore. Só vale com a fonte Nuvem; a usina publica valores novos a cada minuto, aproximadamente."
         }
+      }
+    }
+  },
+  "selector": {
+    "source": {
+      "options": {
+        "local": "Local (proxy MQTT)",
+        "cloud": "Nuvem"
       }
     }
   },
@@ -59,7 +73,10 @@
       "pv_current": { "name": "Corrente PV {index}" },
       "active_alarms": { "name": "Alarmes ativos" },
       "isolated_alarm_inverters": { "name": "Inversores com alarme isolado" },
-      "latest_alarm": { "name": "Último alarme" }
+      "latest_alarm": { "name": "Último alarme" },
+      "dc_power": { "name": "Potência CC" },
+      "pv_energy": { "name": "Energia PV {index}" },
+      "last_local_message": { "name": "Última mensagem local" }
     },
     "binary_sensor": {
       "online": { "name": "Online" },

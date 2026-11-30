@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import timedelta
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -20,12 +20,30 @@ from .const import (
     ALARM_HISTORY_DAYS,
     ALARM_RECENT_DAYS,
     ALARM_RECENT_DAYS_MIN,
+    ALARM_SCAN_INTERVAL,
     DOMAIN,
+    SOURCE_CLOUD,
 )
+
+if TYPE_CHECKING:
+    from .local import LocalHub
+    from .roster import Roster
 
 _LOGGER = logging.getLogger(__name__)
 
-type RockcoreConfigEntry = ConfigEntry[RockcoreCoordinator]
+
+@dataclass(slots=True)
+class RockcoreData:
+    """Runtime data of a config entry."""
+
+    #: ``cloud``: polls everything. ``local``: an :class:`AlarmCoordinator`.
+    coordinator: RockcoreCoordinator
+    source: str = SOURCE_CLOUD
+    #: The MQTT listener, in local mode only.
+    hub: LocalHub | None = None
+
+
+type RockcoreConfigEntry = ConfigEntry[RockcoreData]
 
 
 @dataclass(slots=True)
@@ -127,6 +145,11 @@ class RockcoreCoordinator(DataUpdateCoordinator[dict[str, StationData]]):
             update_interval=update_interval,
         )
         self.client = client
+        self._alarm_error_logged = False
+
+    #: Local mode raises (only the alarm entities go unavailable); cloud mode
+    #: keeps the previous alarms so the readings stay up.
+    _raise_alarm_errors = False
 
     async def _async_update_data(self) -> dict[str, StationData]:
         """Fetch plants, their inverters and the live values of each inverter."""
@@ -196,11 +219,24 @@ class RockcoreCoordinator(DataUpdateCoordinator[dict[str, StationData]]):
         by device. The plant's ``isAlarm`` flag is deliberately ignored: it stays
         false even while alarms are open, so it never reflected reality.
         """
-        active, latest, recent = await asyncio.gather(
-            self.client.async_get_active_alarms(),
-            self.client.async_get_latest_alarm(),
-            self.client.async_get_recent_alarms(ALARM_HISTORY_DAYS),
-        )
+        try:
+            active, latest, recent = await asyncio.gather(
+                self.client.async_get_active_alarms(),
+                self.client.async_get_latest_alarm(),
+                self.client.async_get_recent_alarms(ALARM_HISTORY_DAYS),
+            )
+        except RockcoreAuthError:
+            raise
+        except RockcoreError as err:
+            if self._raise_alarm_errors:
+                raise
+            # Cloud mode: the readings must not go down with the alarm list.
+            if not self._alarm_error_logged:
+                _LOGGER.warning("Could not list the alarms, keeping the last ones: %s", err)
+                self._alarm_error_logged = True
+            self._keep_previous_alarms(stations)
+            return
+        self._alarm_error_logged = False
 
         # An alarm carries the device UUID and the serial, never the numeric id.
         by_mdm: dict[str, InverterData] = {}
@@ -239,6 +275,21 @@ class RockcoreCoordinator(DataUpdateCoordinator[dict[str, StationData]]):
 
         self._score_alarms(stations, recent)
 
+    def _keep_previous_alarms(self, stations: dict[str, StationData]) -> None:
+        """Copy the alarms of the previous cycle (empty the first time)."""
+        previous = self.data or {}
+        for station_id, station in stations.items():
+            old = previous.get(station_id)
+            if old is None:
+                continue
+            station.active_alarms = old.active_alarms
+            station.latest_alarm = old.latest_alarm
+            station.alarm_stats = old.alarm_stats
+            for org_id, inverter in station.inverters.items():
+                if old_inv := old.inverters.get(org_id):
+                    inverter.active_alarms = old_inv.active_alarms
+                    inverter.alarm_stats = old_inv.alarm_stats
+
     @staticmethod
     def _score_alarms(
         stations: dict[str, StationData], recent: list[dict[str, Any]]
@@ -273,3 +324,45 @@ class RockcoreCoordinator(DataUpdateCoordinator[dict[str, StationData]]):
                 station.config = await self.client.async_get_station_info(station.station_id)
             except RockcoreError as err:  # non-fatal, only used for extra attributes
                 _LOGGER.debug("Could not load config of plant %s: %s", station.station_id, err)
+
+
+class AlarmCoordinator(RockcoreCoordinator):
+    """Local mode: the cloud is only asked for alarms, the plant comes from the roster.
+
+    The data is pre-filled from the roster so the alarm entities can be built
+    even when the first poll fails; they then stay unavailable until the cloud
+    answers, while every local reading keeps working.
+    """
+
+    _raise_alarm_errors = True
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry: RockcoreConfigEntry,
+        client: RockcoreClient,
+        roster: Roster,
+    ) -> None:
+        """Initialise the coordinator."""
+        super().__init__(hass, config_entry, client, ALARM_SCAN_INTERVAL)
+        self.roster = roster
+        self.data = self._build()
+        # Alarm entities stay unavailable until the first poll answers.
+        self.last_update_success = False
+
+    def _build(self) -> dict[str, StationData]:
+        stations: dict[str, StationData] = {}
+        for item in self.roster.stations:
+            station = StationData(station_id=item.station_id, info={"name": item.name})
+            for inv in item.inverters:
+                rows = inv.as_cloud_rows()
+                station.inverters[inv.org_id] = InverterData(
+                    org_id=inv.org_id, summary=rows["summary"], data=rows["data"]
+                )
+            stations[item.station_id] = station
+        return stations
+
+    async def _async_fetch(self) -> dict[str, StationData]:
+        stations = self._build()
+        await self._async_load_alarms(stations)
+        return stations

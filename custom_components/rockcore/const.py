@@ -11,6 +11,34 @@ MANUFACTURER: Final = "Rockcore"
 
 CONF_SCAN_INTERVAL: Final = "scan_interval"
 
+#: Where the readings come from: the local MQTT proxy or the cloud. Entries
+#: created before the option existed have no value and stay on the cloud.
+CONF_SOURCE: Final = "source"
+SOURCE_LOCAL: Final = "local"
+SOURCE_CLOUD: Final = "cloud"
+DEFAULT_SOURCE: Final = SOURCE_LOCAL
+LEGACY_SOURCE: Final = SOURCE_CLOUD
+
+#: In local mode the cloud is only polled for alarms.
+ALARM_SCAN_INTERVAL: Final = timedelta(minutes=5)
+
+#: A live value (sent every 30 s) is stale after this long.
+LOCAL_FAST_MAX_AGE: Final = timedelta(minutes=3)
+#: The AC power arrives with the energy message, about every 10 min.
+LOCAL_SLOW_MAX_AGE: Final = timedelta(minutes=20)
+#: How often availability is re-evaluated without a new message.
+LOCAL_REFRESH_INTERVAL: Final = timedelta(seconds=30)
+#: Delay before the one-off cloud read that refines a cloud energy anchor,
+#: so the cloud has processed the message the proxy relayed.
+LOCAL_REFINE_DELAY: Final = timedelta(seconds=60)
+#: Status published by the MQTT proxy (diagnostic only).
+PROXY_STATUS_TOPIC: Final = "rockcore/proxy/status"
+
+ENERGY_STORE_KEY: Final = "rockcore_energy"
+ROSTER_STORE_KEY: Final = "rockcore_roster"
+STORE_VERSION: Final = 1
+STORE_SAVE_DELAY: Final = 30
+
 DEFAULT_SCAN_INTERVAL: Final = timedelta(seconds=60)
 MIN_SCAN_INTERVAL: Final = 30
 MAX_SCAN_INTERVAL: Final = 900

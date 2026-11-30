@@ -301,8 +301,12 @@ class RockcoreClient:
     ) -> list[dict[str, Any]]:
         """Page through ``pageByAreaId``, the only listing with server-side filters."""
         if not self._area_id:
-            # Without a region we cannot use the server-side filter at all.
-            return []
+            # The region comes with the login. A client restored without one
+            # (e.g. set up from the cached roster) logs in first; an empty list
+            # here would read as "no alarms", so a missing region is an error.
+            await self.async_login()
+        if not self._area_id:
+            raise RockcoreError("The login did not return a region (areaId); cannot list alarms")
 
         alarms: list[dict[str, Any]] = []
         params: dict[str, Any] = {

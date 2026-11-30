@@ -121,7 +121,71 @@ The polling interval (default **60 s**, range 30–900 s) can be changed under t
 single plant with seven microinverters. The two alarm calls are per account, not per inverter, so
 they do not grow with the plant.
 
-## Energy dashboard
+## Local data (MQTT proxy)
+
+Since 1.3.0 the readings can come from the plant itself instead of the cloud. Each
+microinverter's Wi-Fi module (HF-LPT270) talks plain MQTT 3.1.1 to the Rockcore cloud: every
+30 s it publishes the PV inputs, grid voltage and frequency, temperature and Wi-Fi signal, and
+every ~10 min the AC power and the lifetime counters. The **rockcore-mqtt-proxy** (folder
+[`rockcore-mqtt-proxy`](rockcore-mqtt-proxy), installed as a Home Assistant add-on or with
+`install.sh` + Docker Compose) sits between the modules and the cloud, relays every byte so the
+RC-C app keeps working, and mirrors each message onto your MQTT broker under the same topic
+(`jowoiot/toServer/v2/<client id>`). If the cloud is unreachable the proxy answers the modules
+itself, so the data keeps flowing.
+
+**Settings → Devices & services → Rockcore Solar (RC-C) → Configure → Data source**:
+
+| Option | What it does |
+| --- | --- |
+| **Local (MQTT proxy)** | Readings from MQTT, pushed as they arrive. The default for new entries. Needs the MQTT integration; without it the entry waits in "retrying setup". |
+| **Cloud** | Everything polled from the cloud, as before 1.3.0. Entries created before 1.3.0 stay on this until you change it. |
+
+**Point every module at the proxy before switching the source to local.** With a partial
+migration the inverters that do not go through the proxy yet keep their energy frozen and their
+power unavailable until their first local message (their energy is then re-aligned with the
+cloud, see below). Switching to cloud keeps every local total and only forgets the last readings;
+back on local, the first reading of each inverter re-anchors and triggers a refinement, so nothing
+drops even with the cloud down. An inverter with no stored state and no fresh cloud anchor (cloud
+unreachable at setup) starts from its own counter and is still refined once the cloud answers.
+
+Changing the option reloads the entry. In local mode:
+
+- **The cloud is still used, but only for two things**: the plant and inverter list (names, ids,
+  models) at setup, cached so Home Assistant starts without the cloud; and the **alarms**, polled
+  every 5 min. If the cloud is down only the alarm entities go unavailable. The polling interval
+  option only applies to the cloud mode.
+- **The entities are the same** (same unique ids, so the entity ids and their history carry on),
+  plus *DC power* (sum of the PV inputs, every 30 s, faster than the AC power), *PV n energy* per
+  input and *Last local message* (diagnostic). Every reading carries a `source` attribute
+  (`local` or `cloud`).
+- Live values turn unavailable 3 min after the last message (the AC power after 20 min, as it
+  only arrives every ~10 min). **Power sensors report 0 instead of unavailable while the sun is
+  below the horizon**: the modules switch off with the panels at night.
+
+### Energy counters
+
+The modules' lifetime counters cannot be used as they are: they **go back whenever the Wi-Fi
+module reboots**, which every unit does every 20–80 s at dusk. So the integration keeps its own
+accumulator per inverter, per PV input and per plant (stored in `.storage/rockcore_energy`):
+each reading adds only the step from the previous reading, a drop just re-anchors, and a step
+larger than the inverter could have produced since the previous reading (nominal power × elapsed
+time × 1.5 + 50 Wh) is ignored and logged. Day, month and year are computed from the accumulator
+in Home Assistant's local time and survive restarts.
+
+On the first local setup the accumulators start from the cloud's counters (lifetime, day, month,
+year), so the *Total energy* sensor used by the Energy dashboard carries on without a jump. About a
+minute after each inverter's first local reading the inverter and plant counters are read from the
+cloud once more (the proxy relays everything, so the cloud counted the same messages): the total
+becomes the larger of the two, never lower, and each of day, month and year takes the cloud's
+value, clamped so it never decreases and never grows more than the total did (a stale day from
+yesterday just after midnight cannot inflate today). A failed read is retried on the next reading,
+three times at most.
+
+Stale power reads **0** rather than unavailable at night, and also in the morning until the
+module's first message (the last message predates the most recent sunrise, taken from
+`sun.sun`'s `next_rising`). Energy sensors stay available at night:
+their value belongs to Home Assistant, not to the module.
+
 
 **Settings → Dashboards → Energy → Solar panels → Add solar production**, and pick the plant's
 **Total energy** sensor — the lifetime counter, not the daily one. (Its entity id follows your
