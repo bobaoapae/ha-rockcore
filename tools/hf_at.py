@@ -89,17 +89,24 @@ class AtClient:
         return self.command("AT+" + key)
 
     def reboot(self) -> None:
-        """Send AT+Z; the module may restart before it answers."""
+        """Send AT+Z; the module may restart before it answers.
+
+        The session is then left without AT+Q: measured on 2026-11-30, an AT+Q
+        sent right after AT+Z cancels the restart, and a new WEBU or NETP only
+        applies after one. Callers confirm the restart with wait_down().
+        """
+        self._rebooting = True
         try:
             self.command("AT+Z")
         except AtError:
             pass
 
     def close(self) -> None:
-        try:
-            self.sock.sendto(b"AT+Q\r", (self.ip, self.port))
-        except OSError:
-            pass
+        if not getattr(self, "_rebooting", False):
+            try:
+                self.sock.sendto(b"AT+Q\r", (self.ip, self.port))
+            except OSError:
+                pass
         self.sock.close()
 
     def __enter__(self) -> "AtClient":
@@ -210,6 +217,33 @@ def save_original(path: str, ip: str, values: dict, proxy_host: str | None = Non
 
 
 # -------------------------------------------------------------------- writes
+def wait_down(ip: str, port: int, deadline_s: float = 20.0) -> bool:
+    """Return True once the module stops answering the handshake (it is restarting)."""
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        at = AtClient(ip, port, timeout=1.0)
+        try:
+            at.handshake()
+        except (AtError, OSError):
+            return True
+        finally:
+            at._rebooting = True  # never send AT+Q while probing
+            at.close()
+        time.sleep(0.5)
+    return False
+
+
+def confirm_restart(ip: str, port: int, reboot_wait: float) -> bool:
+    """AT+Z was sent: require the module to go away and come back."""
+    if not wait_down(ip, port, min(20.0, reboot_wait)):
+        print(f"{ip}: module did not restart after AT+Z", file=sys.stderr)
+        return False
+    if not wait_back(ip, port, reboot_wait):
+        print(f"{ip}: module did not come back within {reboot_wait:.0f} s", file=sys.stderr)
+        return False
+    return True
+
+
 def wait_back(ip: str, port: int, deadline_s: float) -> bool:
     """Re-try the handshake until the module answers or the deadline passes."""
     deadline = time.monotonic() + deadline_s
@@ -251,8 +285,7 @@ def set_webu(ip: str, user: str, password: str, port: int, http_port: int, rollb
         at.command(f"AT+WEBU={user},{password}")
         at.reboot()
     print(f"{ip}: WEBU written, module rebooting (rollback in {rollback}, saved {entry['saved_at']})")
-    if not wait_back(ip, port, reboot_wait):
-        print(f"{ip}: module did not come back within {reboot_wait:.0f} s", file=sys.stderr)
+    if not confirm_restart(ip, port, reboot_wait):
         return 1
     url = f"http://{ip}:{http_port}/status_en.html" if http_port != 80 else f"http://{ip}/status_en.html"
     deadline = time.monotonic() + reboot_wait
@@ -269,7 +302,7 @@ def set_webu(ip: str, user: str, password: str, port: int, http_port: int, rollb
 
 
 def set_netp(ip: str, mqtt_port: int, host: str, port: int, rollback: str, reboot: bool,
-             original_netp: str | None = None) -> int:
+             original_netp: str | None = None, reboot_wait: float = 120.0) -> int:
     original = query_all(ip, port)
     save_original(rollback, ip, original, host, original_netp)
     wanted = f"MQTT,{mqtt_port},{host}"
@@ -283,10 +316,12 @@ def set_netp(ip: str, mqtt_port: int, host: str, port: int, rollback: str, reboo
         if reboot:
             at.reboot()
             print(f"{ip}: reboot requested")
+    if reboot and not confirm_restart(ip, port, reboot_wait):
+        return 1
     return 0
 
 
-def revert(ip: str, port: int, rollback: str, webu: bool) -> int:
+def revert(ip: str, port: int, rollback: str, webu: bool, reboot_wait: float = 120.0) -> int:
     entry = load_rollback(rollback).get(ip)
     if not entry:
         print(f"{ip}: not in {rollback}", file=sys.stderr)
@@ -301,7 +336,7 @@ def revert(ip: str, port: int, rollback: str, webu: bool) -> int:
             return 1
         at.reboot()
     print(f"{ip}: restored NETP {entry['NETP']!r}" + (" and WEBU" if webu else "") + ", rebooting")
-    return 0
+    return 0 if confirm_restart(ip, port, reboot_wait) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -348,8 +383,9 @@ def main(argv: list[str] | None = None) -> int:
             return set_webu(args.ip, args.user, args.password, args.port, args.http_port, rollback,
                             args.reboot_wait, args.original)
         if args.cmd == "set-netp":
-            return set_netp(args.ip, args.mqtt_port, args.host, args.port, rollback, args.reboot, args.original)
-        return revert(args.ip, args.port, rollback, args.webu)
+            return set_netp(args.ip, args.mqtt_port, args.host, args.port, rollback, args.reboot,
+                            args.original, args.reboot_wait)
+        return revert(args.ip, args.port, rollback, args.webu, args.reboot_wait)
     except AtError as err:
         print(str(err), file=sys.stderr)
         return 1

@@ -18,7 +18,12 @@ import hf_at  # noqa: E402
 
 
 class FakeModule:
-    """UDP AT responder with mutable settings; WEBU takes effect on AT+Z."""
+    """UDP AT responder with mutable settings; WEBU takes effect on AT+Z.
+
+    Like the real HF-LPT270 (measured 2026-11-30): the restart happens ~0.5 s
+    after AT+Z, an AT+Q in between cancels it, and the module is silent while
+    it restarts.
+    """
 
     def __init__(self) -> None:
         self.settings = {"VER": "V4.00.04", "MID": "HF-LPT270", "WEBU": "admin,admin",
@@ -29,6 +34,8 @@ class FakeModule:
         self.fail: set = set()      # keys answered with +ERR on query
         self.double: set = set()    # keys answered twice (second one stale)
         self.reboots = 0
+        self.pending_reboot: float | None = None
+        self.silent_until = 0.0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
@@ -40,9 +47,18 @@ class FakeModule:
     def _run(self) -> None:
         self.sock.settimeout(0.2)
         while not self.stop:
+            now = time.monotonic()
+            if self.pending_reboot is not None and now >= self.pending_reboot:
+                self.pending_reboot = None
+                self.reboots += 1
+                self.active_webu = self.settings["WEBU"]
+                self.authed.clear()
+                self.silent_until = now + 1.5
             try:
                 data, addr = self.sock.recvfrom(4096)
             except socket.timeout:
+                continue
+            if time.monotonic() < self.silent_until:
                 continue
             msg = data.decode().strip()
             self.log.append(msg)
@@ -52,11 +68,11 @@ class FakeModule:
                 self.authed.add(addr)
             elif msg == "AT+Q":
                 self.authed.discard(addr)
+                self.pending_reboot = None
             elif addr not in self.authed:
                 continue
             elif msg == "AT+Z":
-                self.reboots += 1
-                self.active_webu = self.settings["WEBU"]
+                self.pending_reboot = time.monotonic() + 0.5
                 self.sock.sendto(b"+ok\r\n\r\n", addr)
             elif msg.startswith("AT+") and "=" in msg:
                 key, value = msg[3:].split("=", 1)
