@@ -15,6 +15,10 @@
 #                --ha-config DIR       Home Assistant config dir (copies the integration
 #                                      unless HACS already manages ha-rockcore)
 #                --point-modules       Point discovered modules at the proxy (needed with -y)
+#                --keep-netp           Let the proxy keep the discovered modules pointed at it
+#                                      (KEEP_NETP = their IPs, KEEP_NETP_HOST = this host)
+#                --listen-ip IP        For DNS diversion: add IP to this host and redirect
+#                                      IP:1883 to the proxy (rockcore-proxy-listen.service)
 #                --broadcast ADDR      Broadcast address for discovery (default 192.168.81.255)
 #                --update              Update an existing installation
 #                --uninstall           Restore modules, stop the proxy and remove it
@@ -26,16 +30,23 @@
 
 set -e
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 GITHUB_REPO="https://github.com/bobaoapae/ha-rockcore"
 DEFAULT_INSTALL_DIR="/opt/rockcore-proxy"
 STATE_DIR="/var/lib/rockcore-proxy"
 ROLLBACK_FILE="${STATE_DIR}/rollback.json"
+SYSTEMD_DIR="/etc/systemd/system"
+LISTEN_UNIT="rockcore-proxy-listen.service"
+LISTEN_REFRESH="rockcore-proxy-listen-refresh.service"
+LISTEN_TIMER="rockcore-proxy-listen.timer"
 
 INSTALL_DIR=""
 HA_CONFIG_DIR=""
 NON_INTERACTIVE=false
 POINT_MODULES=false
+KEEP_NETP_FLAG=false
+LISTEN_IP=""
+DISCOVERED_IPS=""
 BROADCAST="192.168.81.255"
 ACTION="install"
 FORCE=false
@@ -198,6 +209,17 @@ write_env() {
         echo ""
         mqtt_password="${mqtt_password:-${MQTT_PASSWORD:-}}"
     fi
+    # Values a previous install (or the keeper setup) put there are kept unless refused.
+    local key old v_KEEP_NETP="${KEEP_NETP:-}" v_KEEP_NETP_HOST="${KEEP_NETP_HOST:-}" v_ALLOWED_IPS="${ALLOWED_IPS:-}" v_LISTEN_IP=""
+    if [ -f "$env_file" ]; then
+        for key in KEEP_NETP KEEP_NETP_HOST LISTEN_IP ALLOWED_IPS; do
+            old=$(get_env_var "$key")
+            [ -n "$old" ] || continue
+            if ask_yes_no "Keep $key=$old from the existing $env_file?" "y"; then
+                printf -v "v_$key" '%s' "$old"
+            fi
+        done
+    fi
     umask 077
     cat > "$env_file" << EOF
 LISTEN_PORT=${LISTEN_PORT}
@@ -208,8 +230,16 @@ MQTT_PORT=${mqtt_port}
 MQTT_USER=${mqtt_user}
 MQTT_PASSWORD=${mqtt_password}
 FORCE_LOCAL=${FORCE_LOCAL:-}
-ALLOWED_IPS=${ALLOWED_IPS:-}
+ALLOWED_IPS=${v_ALLOWED_IPS}
 LOG_LEVEL=${LOG_LEVEL:-info}
+KEEP_NETP=${v_KEEP_NETP}
+KEEP_NETP_HOST=${v_KEEP_NETP_HOST}
+KEEP_NETP_PORT=${KEEP_NETP_PORT:-}
+KEEP_NETP_INTERVAL=${KEEP_NETP_INTERVAL:-60}
+KEEP_NETP_STABLE=${KEEP_NETP_STABLE:-180}
+KEEP_NETP_PROBE=${KEEP_NETP_PROBE:-10}
+KEEP_NETP_CONFIRM=${KEEP_NETP_CONFIRM:-600}
+LISTEN_IP=${v_LISTEN_IP}
 EOF
     umask 022
     print_success "Wrote $env_file"
@@ -243,20 +273,166 @@ install_integration() {
     print_success "Copied custom_components/rockcore (restart Home Assistant to load it)"
 }
 
-point_modules() {
+# set_env_var KEY VALUE: replace or append KEY=VALUE in docker/.env
+set_env_var() {
+    local env_file="$INSTALL_DIR/docker/.env" key="$1" value="$2" tmp
+    tmp=$(mktemp)
+    grep -v "^${key}=" "$env_file" > "$tmp" || true
+    printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    cat "$tmp" > "$env_file"
+    rm -f "$tmp"
+}
+
+get_env_var() {
+    local env_file="$INSTALL_DIR/docker/.env"
+    [ -f "$env_file" ] || return 0
+    grep "^$1=" "$env_file" | tail -1 | cut -d= -f2-
+}
+
+discover_modules() {
     print_step "Discovering modules (broadcast ${BROADCAST})"
     local found
     if ! found=$(python3 "$INSTALL_DIR/tools/hf_at.py" discover --broadcast "$BROADCAST"); then
         print_warning "Discovery failed"
         return
     fi
-    local ips
-    ips=$(printf '%s' "$found" | python3 -c 'import json,sys; [print(m["ip"]) for m in json.load(sys.stdin)]')
-    if [ -z "$ips" ]; then
+    DISCOVERED_IPS=$(printf '%s' "$found" | python3 -c 'import json,sys; [print(m["ip"]) for m in json.load(sys.stdin)]')
+    if [ -z "$DISCOVERED_IPS" ]; then
         print_info "No Rockcore modules found"
         return
     fi
     printf '%s\n' "$found" | python3 -c 'import json,sys; [print("  %s  %s  %s" % (m["ip"], m["mac"], m["MQTOPIC"])) for m in json.load(sys.stdin)]'
+}
+
+# The keeper writes NETP without the tool, so record every module's original
+# values first: --uninstall reverts from the rollback file.
+setup_keeper() {
+    [ "$KEEP_NETP_FLAG" = true ] || return 0
+    print_step "NETP keeper"
+    if [ -z "$DISCOVERED_IPS" ]; then
+        print_warning "No modules discovered; KEEP_NETP left as it is"
+        return
+    fi
+    local ip
+    for ip in $DISCOVERED_IPS; do
+        if python3 "$INSTALL_DIR/tools/hf_at.py" backup "$ip" --rollback "$ROLLBACK_FILE" ||
+           python3 "$INSTALL_DIR/tools/hf_at.py" backup "$ip" --rollback "$ROLLBACK_FILE" \
+               --original "MQTT,${UPSTREAM_PORT:-1883},${UPSTREAM_HOST:-www.bra-mq.rc-ess.com}"; then
+            :
+        else
+            print_warning "$ip: could not record its original values"
+        fi
+    done
+    local list host_ip
+    list=$(printf '%s\n' $DISCOVERED_IPS | paste -sd, -)
+    host_ip=$(get_host_ip)
+    set_env_var KEEP_NETP "$list"
+    set_env_var KEEP_NETP_HOST "$host_ip"
+    # With allowed_ips set, a kept module outside it would be refused (the proxy ignores it with an ERROR).
+    local allowed
+    allowed=$(get_env_var ALLOWED_IPS)
+    if [ -n "$allowed" ]; then
+        for ip in $DISCOVERED_IPS; do
+            case ",$allowed," in
+                *",$ip,"*) ;;
+                *) allowed="$allowed,$ip" ;;
+            esac
+        done
+        set_env_var ALLOWED_IPS "$allowed"
+    fi
+    (cd "$INSTALL_DIR/docker" && $DOCKER_COMPOSE up -d)
+    print_success "Keeper on for $list -> ${host_ip}:${LISTEN_PORT}"
+}
+
+install_listen_ip() {
+    [ -n "$LISTEN_IP" ] || return 0
+    print_step "Listen IP ${LISTEN_IP} (DNS diversion)"
+    if [[ ! "$LISTEN_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        print_error "--listen-ip must be an IPv4 address"
+        exit 1
+    fi
+    command -v iptables &> /dev/null || { print_error "iptables not found"; exit 1; }
+    chmod 755 "$INSTALL_DIR/docker/listen-ip.sh"
+    # A previous --listen-ip is torn down first (its ExecStop removes what its marker records).
+    if [ -f "$SYSTEMD_DIR/$LISTEN_TIMER" ]; then
+        systemctl stop "$LISTEN_TIMER" || print_warning "systemctl stop $LISTEN_TIMER failed"
+    fi
+    if [ -f "$SYSTEMD_DIR/$LISTEN_UNIT" ]; then
+        systemctl stop "$LISTEN_UNIT" || print_warning "systemctl stop $LISTEN_UNIT failed"
+    fi
+    local up="/bin/bash ${INSTALL_DIR}/docker/listen-ip.sh up ${LISTEN_IP} ${LISTEN_PORT} ${STATE_DIR}"
+    cat > "$SYSTEMD_DIR/$LISTEN_UNIT" << EOF
+[Unit]
+Description=Rockcore MQTT proxy: ${LISTEN_IP} on this host, :1883 redirected to :${LISTEN_PORT}
+After=docker.service network-online.target
+Wants=network-online.target
+# Restarted with Docker, so the redirect goes back in front of Docker's own rules.
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=30
+ExecStart=${up}
+ExecStop=/bin/bash ${INSTALL_DIR}/docker/listen-ip.sh down ${LISTEN_IP} ${LISTEN_PORT} ${STATE_DIR}
+
+[Install]
+WantedBy=multi-user.target docker.service
+EOF
+    cat > "$SYSTEMD_DIR/$LISTEN_REFRESH" << EOF
+[Unit]
+Description=Rockcore MQTT proxy: re-apply ${LISTEN_IP} and its redirect (idempotent)
+After=docker.service $LISTEN_UNIT
+Requisite=$LISTEN_UNIT
+
+[Service]
+Type=oneshot
+ExecStart=${up}
+EOF
+    cat > "$SYSTEMD_DIR/$LISTEN_TIMER" << EOF
+[Unit]
+Description=Rockcore MQTT proxy: re-apply the listen IP every 5 min
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=$LISTEN_REFRESH
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "$LISTEN_UNIT" "$LISTEN_TIMER"
+    systemctl restart "$LISTEN_UNIT"
+    systemctl restart "$LISTEN_TIMER"
+    set_env_var LISTEN_IP "$LISTEN_IP"
+    print_success "${LISTEN_IP}:1883 -> :${LISTEN_PORT} ($LISTEN_UNIT, $LISTEN_TIMER)"
+}
+
+remove_listen_ip() {
+    local addr unit
+    addr=$(get_env_var LISTEN_IP)
+    for unit in "$LISTEN_TIMER" "$LISTEN_REFRESH" "$LISTEN_UNIT"; do
+        if [ -f "$SYSTEMD_DIR/$unit" ]; then
+            systemctl disable --now "$unit" || print_warning "systemctl disable $unit failed"
+            rm -f "$SYSTEMD_DIR/$unit"
+        fi
+    done
+    systemctl daemon-reload || true
+    # ExecStop already ran; again in case the unit was missing or failed.
+    if [ -n "$addr" ] && [ -f "$INSTALL_DIR/docker/listen-ip.sh" ]; then
+        local port
+        port=$(get_env_var LISTEN_PORT)
+        bash "$INSTALL_DIR/docker/listen-ip.sh" down "$addr" "${port:-$LISTEN_PORT}" "$STATE_DIR" ||
+            print_warning "Could not remove the redirect/IP for $addr"
+    fi
+}
+
+
+point_modules() {
+    [ -n "$DISCOVERED_IPS" ] || return 0
+    local ips="$DISCOVERED_IPS"
     local host_ip
     host_ip=$(get_host_ip)
     if [ "$POINT_MODULES" != true ]; then
@@ -297,7 +473,23 @@ uninstall() {
         ask_yes_no "Restore the modules, stop the proxy and remove $INSTALL_DIR?" "n" || exit 0
     fi
     check_install_dir || exit 1
-    local failures=0
+    DOCKER_COMPOSE=$(get_docker_compose_cmd)
+    local failures=0 keeper_stopped=false listen_ip
+    listen_ip=$(get_env_var LISTEN_IP)
+    # A running keeper would point the reverted modules back at the proxy.
+    if [ -n "$(get_env_var KEEP_NETP)" ] && [ -f "$INSTALL_DIR/docker/docker-compose.yml" ]; then
+        if [ -z "$DOCKER_COMPOSE" ]; then
+            print_error "KEEP_NETP is set but docker compose is missing: cannot stop the keeper; nothing changed"
+            exit 1
+        fi
+        print_info "Stopping the proxy first (its NETP keeper would undo the revert)"
+        if ! (cd "$INSTALL_DIR/docker" && $DOCKER_COMPOSE stop); then
+            print_error "Could not stop the proxy; the keeper would undo the revert, so nothing was changed."
+            print_error "Stop it by hand (docker compose -f $INSTALL_DIR/docker/docker-compose.yml stop) and run --uninstall again."
+            exit 1
+        fi
+        keeper_stopped=true
+    fi
     if [ -f "$ROLLBACK_FILE" ]; then
         local ips
         ips=$(python3 -c 'import json,sys; [print(k) for k in json.load(open(sys.argv[1]))]' "$ROLLBACK_FILE")
@@ -311,61 +503,86 @@ uninstall() {
         done
     fi
     if [ "$failures" -gt 0 ] && [ "$FORCE" != true ]; then
+        if [ "$keeper_stopped" = true ]; then
+            (cd "$INSTALL_DIR/docker" && $DOCKER_COMPOSE start) || print_warning "Could not start the proxy again"
+        fi
         print_error "$failures module(s) could not be restored; the proxy stays up so they keep working."
         print_error "Fix them (tools/hf_at.py revert <ip>) and run --uninstall again, or add --force."
         exit 1
     fi
-    DOCKER_COMPOSE=$(get_docker_compose_cmd)
+    remove_listen_ip
     if [ -f "$INSTALL_DIR/docker/docker-compose.yml" ] && [ -n "$DOCKER_COMPOSE" ]; then
         (cd "$INSTALL_DIR/docker" && $DOCKER_COMPOSE down)
     fi
     rm -rf "$INSTALL_DIR"
     print_success "Removed $INSTALL_DIR (rollback file left in $STATE_DIR)"
+    echo ""
+    print_warning "=================================================================="
+    print_warning " If you diverted the modules by DNS or by NAT, remove the DNS"
+    print_warning " rewrite of www.bra-mq.rc-ess.com / the router NAT rule BEFORE the"
+    print_warning " modules reconnect, otherwise they keep pointing at an IP that no"
+    print_warning " longer exists${listen_ip:+ ($listen_ip)} or at a proxy that is gone."
+    print_warning "=================================================================="
 }
 
 show_help() {
-    sed -n '2,26p' "$0" | sed 's/^#//'
+    sed -n '2,30p' "$0" | sed 's/^#//'
 }
 
 #-------------------------------------------------------------------------------
 # Main
 #-------------------------------------------------------------------------------
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        -h|--help) show_help; exit 0 ;;
-        -y|--yes) NON_INTERACTIVE=true ;;
-        -d|--dir) INSTALL_DIR="$2"; shift ;;
-        --ha-config) HA_CONFIG_DIR="$2"; shift ;;
-        --point-modules) POINT_MODULES=true ;;
-        --broadcast) BROADCAST="$2"; shift ;;
-        --update) ACTION="update" ;;
-        --uninstall) ACTION="uninstall" ;;
-        --force) FORCE=true ;;
-        *) print_error "Unknown option: $1"; show_help; exit 1 ;;
-    esac
-    shift
-done
+main() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) show_help; exit 0 ;;
+            -y|--yes) NON_INTERACTIVE=true ;;
+            -d|--dir) INSTALL_DIR="$2"; shift ;;
+            --ha-config) HA_CONFIG_DIR="$2"; shift ;;
+            --point-modules) POINT_MODULES=true ;;
+            --keep-netp) KEEP_NETP_FLAG=true ;;
+            --listen-ip) LISTEN_IP="$2"; shift ;;
+            --broadcast) BROADCAST="$2"; shift ;;
+            --update) ACTION="update" ;;
+            --uninstall) ACTION="uninstall" ;;
+            --force) FORCE=true ;;
+            *) print_error "Unknown option: $1"; show_help; exit 1 ;;
+        esac
+        shift
+    done
 
-INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
-print_header
-check_root
+    INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+    print_header
+    check_root
 
-if [ "$ACTION" = "uninstall" ]; then
-    uninstall
-    exit 0
+    if [ "$ACTION" = "uninstall" ]; then
+        uninstall
+        exit 0
+    fi
+
+    check_prerequisites
+    fetch_repo
+    write_env
+    start_proxy
+    install_integration
+    if [ "$ACTION" = "install" ] || [ "$POINT_MODULES" = true ] || [ "$KEEP_NETP_FLAG" = true ]; then
+        discover_modules
+        if [ "$ACTION" = "install" ] || [ "$POINT_MODULES" = true ]; then
+            point_modules
+        fi
+        # After point_modules: the rollback then already holds the originals it read.
+        setup_keeper
+    fi
+    install_listen_ip
+
+    print_step "Done"
+    print_info "Logs:   docker logs -f rockcore-mqtt-proxy"
+    print_info "Status: mosquitto_sub -t rockcore/proxy/status -v"
+    print_info "Undo:   sudo $INSTALL_DIR/install.sh --uninstall"
+}
+
+# Sourcing the file (tests) only defines the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
 fi
-
-check_prerequisites
-fetch_repo
-write_env
-start_proxy
-install_integration
-if [ "$ACTION" = "install" ] || [ "$POINT_MODULES" = true ]; then
-    point_modules
-fi
-
-print_step "Done"
-print_info "Logs:   docker logs -f rockcore-mqtt-proxy"
-print_info "Status: mosquitto_sub -t rockcore/proxy/status -v"
-print_info "Undo:   sudo $INSTALL_DIR/install.sh --uninstall"

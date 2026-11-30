@@ -38,8 +38,8 @@ jobs:
         run: python -m pytest -q
       - name: hf_at tests
         run: python -m pytest -q tools/tests
-      - name: install.sh uninstall tests (need root)
-        run: sudo -E env "PATH=$PATH" python -m pytest -q tools/tests/test_install_uninstall.py
+      - name: install.sh and listen-ip.sh tests (need root)
+        run: sudo -E env "PATH=$PATH" python -m pytest -q tools/tests/test_install_uninstall.py tools/tests/test_listen_ip.py
 
   init:
     runs-on: ubuntu-latest

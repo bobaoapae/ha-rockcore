@@ -4,12 +4,15 @@
 #   listen-ip.sh up|down <ip> <listen_port> [state_dir]
 #
 # up:   adds <ip>/32 to the interface of the default route (only if no
-#       interface has it yet; remembered in <state_dir>/listen-ip-added) and
-#       puts "-d <ip> -p tcp --dport 1883 -j REDIRECT --to-ports <listen_port>"
+#       interface has it yet; refused if arping -D sees another host using it)
+#       and puts "-d <ip> -p tcp --dport 1883 -j REDIRECT --to-ports <port>"
 #       at the top of nat PREROUTING, ahead of Docker's jump (the host
-#       mosquitto publishes 0.0.0.0:1883 through Docker).
-# down: removes the rule and, if "up" added it, the IP.
-# Run by rockcore-proxy-listen.service; safe to run repeatedly.
+#       mosquitto publishes 0.0.0.0:1883 through Docker). What was set up is
+#       recorded in <state_dir>/listen-ip-added ("ip dev port added").
+# down: removes what the marker records (not what the arguments say, so a
+#       changed --listen-ip still cleans up the old one), then the rule for the
+#       arguments if present. The IP is only removed if "up" added it.
+# Run by rockcore-proxy-listen.service and every 5 min by its timer; safe to repeat.
 set -euo pipefail
 
 action="${1:-}"
@@ -18,22 +21,25 @@ port="${3:-}"
 state="${4:-/var/lib/rockcore-proxy}"
 marker="$state/listen-ip-added"
 
-if [[ ! "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || [[ ! "$port" =~ ^[0-9]{1,5}$ ]]; then
-    echo "usage: $0 up|down <ipv4> <listen_port> [state_dir]" >&2
-    exit 2
-fi
-rule=(-d "$addr" -p tcp --dport 1883 -j REDIRECT --to-ports "$port")
+usage() { echo "usage: $0 up|down <ipv4> <listen_port> [state_dir]" >&2; exit 2; }
+valid_ip() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; }
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]]; }
 
-rule_present() { iptables -t nat -C PREROUTING "${rule[@]}" >/dev/null 2>&1; }
+valid_ip "$addr" && valid_port "$port" || usage
 
-remove_rule() {
+rule_for() { echo "-d $1 -p tcp --dport 1883 -j REDIRECT --to-ports $2"; }
+
+remove_rule() {  # remove_rule IP PORT
     local n=0
-    while rule_present; do
-        iptables -t nat -D PREROUTING "${rule[@]}"
+    # shellcheck disable=SC2046
+    while iptables -t nat -C PREROUTING $(rule_for "$1" "$2") >/dev/null 2>&1; do
+        iptables -t nat -D PREROUTING $(rule_for "$1" "$2")
         n=$((n + 1))
-        [ "$n" -lt 10 ] || { echo "rule still present after 10 deletions" >&2; exit 1; }
+        [ "$n" -lt 10 ] || { echo "rule for $1 still present after 10 deletions" >&2; exit 1; }
     done
 }
+
+has_ip() { ip -o -4 addr show | awk '{print $4}' | cut -d/ -f1 | grep -qxF "$1"; }
 
 case "$action" in
     up)
@@ -42,30 +48,45 @@ case "$action" in
             echo "no default route" >&2
             exit 1
         fi
-        if ! ip -o -4 addr show | awk '{print $4}' | cut -d/ -f1 | grep -qxF "$addr"; then
+        added=0
+        if [ -f "$marker" ]; then
+            read -r m_addr _ _ m_added < "$marker" || true
+            [ "$m_addr" = "$addr" ] && [ "${m_added:-0}" = 1 ] && added=1
+        fi
+        if ! has_ip "$addr"; then
+            if command -v arping >/dev/null 2>&1; then
+                if ! arping -D -q -c 2 -w 3 -I "$dev" "$addr"; then
+                    echo "$addr is already used by another host on $dev (arping -D); not adding it" >&2
+                    exit 1
+                fi
+            fi
             ip addr add "$addr/32" dev "$dev"
-            mkdir -p "$state"
-            echo "$addr $dev" > "$marker"
+            added=1
             echo "added $addr/32 to $dev"
         fi
+        mkdir -p "$state"
+        echo "$addr $dev $port $added" > "$marker"
         # Delete and re-insert so the rule is always first, even after Docker re-added its own.
-        remove_rule
-        iptables -t nat -I PREROUTING 1 "${rule[@]}"
+        remove_rule "$addr" "$port"
+        # shellcheck disable=SC2046
+        iptables -t nat -I PREROUTING 1 $(rule_for "$addr" "$port")
         echo "redirect $addr:1883 -> :$port"
         ;;
     down)
-        remove_rule
         if [ -f "$marker" ]; then
-            read -r m_addr m_dev < "$marker"
-            if [ "$m_addr" = "$addr" ] && ip -o -4 addr show dev "$m_dev" | awk '{print $4}' | grep -qxF "$addr/32"; then
-                ip addr del "$addr/32" dev "$m_dev"
-                echo "removed $addr/32 from $m_dev"
+            read -r m_addr m_dev m_port m_added < "$marker" || true
+            if valid_ip "${m_addr:-}" && valid_port "${m_port:-}"; then
+                remove_rule "$m_addr" "$m_port"
+                if [ "${m_added:-0}" = 1 ] && ip -o -4 addr show dev "$m_dev" | awk '{print $4}' | grep -qxF "$m_addr/32"; then
+                    ip addr del "$m_addr/32" dev "$m_dev"
+                    echo "removed $m_addr/32 from $m_dev"
+                fi
             fi
             rm -f "$marker"
         fi
+        remove_rule "$addr" "$port"
         ;;
     *)
-        echo "usage: $0 up|down <ipv4> <listen_port> [state_dir]" >&2
-        exit 2
+        usage
         ;;
 esac

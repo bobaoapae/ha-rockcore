@@ -148,6 +148,23 @@ back on local, the first reading of each inverter re-anchors and triggers a refi
 drops even with the cloud down. An inverter with no stored state and no fresh cloud anchor (cloud
 unreachable at setup) starts from its own counter and is still refined once the cloud answers.
 
+### Pointing the modules at the proxy
+
+Three ways, described with examples in the [proxy README](rockcore-mqtt-proxy/README.md#pointing-the-modules-at-the-proxy):
+
+1. **NETP keeper** (proxy option `keep_netp`, or `install.sh --keep-netp`): the proxy rewrites a module's
+   `AT+NETP` live when that module has no session and has answered 3 min of consecutive AT probes, and puts
+   the old value back if the module does not connect within 10 min. Needs the proxy to reach UDP 48899 of
+   the modules.
+2. **DNS**: `www.bra-mq.rc-ess.com` rewritten only for the module IPs to an address where the proxy listens on
+   1883 (`install.sh --listen-ip <ip>`). Never for every client: the proxy resolves the same name.
+3. **NAT on the router**: dst-nat of the modules' `<cloud ip>:1883` to the proxy (the cloud IP can change).
+
+Use the keeper plus one of the diversions: after every boot the inverter may put NETP back to the cloud
+(its microcontroller rewrites the module configuration), and the keeper waits for the module to settle
+first. Never restart only the Wi-Fi module (`AT+Z`): the inverter stays in a registration loop with no
+readings for 5–30 min.
+
 Changing the option reloads the entry. In local mode:
 
 - **The cloud is still used, but only for two things**: the plant and inverter list (names, ids,
