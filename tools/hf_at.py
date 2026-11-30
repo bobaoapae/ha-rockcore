@@ -4,7 +4,8 @@
 Protocol (UDP 48899, unicast): send "HF-A11ASSISTHREAD" -> reply "ip,mac,model";
 send "+ok"; then "AT+XXX\r" commands (reply "+ok=..." or "+ERR=..."); end with "AT+Q\r".
 
-Only set-webu, set-netp and revert write anything. Every write first stores the
+Only set-webu, set-netp and revert write to the module (backup only records its
+values). Every write first stores the
 original values in a rollback file; an existing entry for an IP is never replaced.
 
 Standard library only; Python 3.9+.
@@ -29,6 +30,7 @@ HANDSHAKE = b"HF-A11ASSISTHREAD"
 QUERY_KEYS = ["VER", "MID", "WEBU", "NETP", "MQLOGIN", "MQID", "MQTOPIC"]
 ROLLBACK_KEYS = ["VER", "WEBU", "NETP", "MQLOGIN", "MQID", "MQTOPIC"]
 SYSTEM_ROLLBACK = "/var/lib/rockcore-proxy/rollback.json"
+SYSTEM_ENV = "/opt/rockcore-proxy/docker/.env"
 PROXY_PORT = 1884
 NETP_RE = re.compile(r"^MQTT,\d+,\S+$")
 
@@ -273,8 +275,26 @@ def http_status(url: str, user: str, password: str) -> int:
         return 0
 
 
+def status_url(ip: str, http_port: int) -> str:
+    return f"http://{ip}:{http_port}/status_en.html" if http_port != 80 else f"http://{ip}/status_en.html"
+
+
+def check_webu(ip: str, user: str, password: str, http_port: int) -> int:
+    """Read-only: 0 when the web UI accepts user/password (200), 1 otherwise."""
+    code = http_status(status_url(ip, http_port), user, password)
+    if code == 200:
+        print(f"{ip}: web UI accepts these credentials (HTTP 200)")
+        return 0
+    if code == 401:
+        print(f"{ip}: web UI refuses these credentials (HTTP 401); a WEBU written without --reboot "
+              "only applies after the module restarts", file=sys.stderr)
+        return 1
+    print(f"{ip}: web UI unreachable or unexpected answer (HTTP {code})", file=sys.stderr)
+    return 1
+
+
 def set_webu(ip: str, user: str, password: str, port: int, http_port: int, rollback: str,
-             reboot_wait: float, original_netp: str | None = None) -> int:
+             reboot_wait: float, original_netp: str | None = None, reboot: bool = False) -> int:
     if not user or not password or len(user) > 15 or len(password) > 15 or "," in user + password:
         print("user and password must be 1-15 characters without commas", file=sys.stderr)
         return 2
@@ -283,11 +303,16 @@ def set_webu(ip: str, user: str, password: str, port: int, http_port: int, rollb
     old_user, _, old_pw = (original.get("WEBU") or "admin,admin").partition(",")
     with AtClient(ip, port) as at:
         at.command(f"AT+WEBU={user},{password}")
+        if not reboot:
+            print(f"{ip}: WEBU written without a restart (rollback in {rollback}); it applies on the next "
+                  f"natural restart (the module powers down with the panels every evening). "
+                  f"Check later with: hf_at.py check-webu {ip} {user} <password>")
+            return 0
         at.reboot()
     print(f"{ip}: WEBU written, module rebooting (rollback in {rollback}, saved {entry['saved_at']})")
     if not confirm_restart(ip, port, reboot_wait):
         return 1
-    url = f"http://{ip}:{http_port}/status_en.html" if http_port != 80 else f"http://{ip}/status_en.html"
+    url = status_url(ip, http_port)
     deadline = time.monotonic() + reboot_wait
     new = old = 0
     while time.monotonic() < deadline:
@@ -321,7 +346,40 @@ def set_netp(ip: str, mqtt_port: int, host: str, port: int, rollback: str, reboo
     return 0
 
 
-def revert(ip: str, port: int, rollback: str, webu: bool, reboot_wait: float = 120.0) -> int:
+def backup(ip: str, port: int, rollback: str, original_netp: str | None = None) -> int:
+    """Record the module's values in the rollback file without writing to the module."""
+    entry = save_original(rollback, ip, query_all(ip, port), None, original_netp)
+    print(f"{ip}: rollback entry in {rollback} (saved {entry['saved_at']}, NETP {entry['NETP']!r})")
+    return 0
+
+
+def keep_netp_ips(env_file: str | None) -> list[str]:
+    """KEEP_NETP from the proxy's .env (--env, or the installer's file when it exists)."""
+    path = env_file or (SYSTEM_ENV if os.path.exists(SYSTEM_ENV) else None)
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    value = ""
+    for line in lines:
+        if line.startswith("KEEP_NETP="):
+            value = line.split("=", 1)[1].strip().strip('"').strip("'")
+    return [x.strip() for x in value.replace(";", ",").split(",") if x.strip()]
+
+
+def warn_if_kept(ip: str, env_file: str | None) -> None:
+    if ip in keep_netp_ips(env_file):
+        print(f"WARNING: {ip} is in KEEP_NETP of the proxy's .env: while the proxy runs, its NETP keeper "
+              f"will point the module back at the proxy. Remove {ip} from KEEP_NETP (and restart the proxy) "
+              f"before reverting, or stop the proxy.", file=sys.stderr)
+
+
+def revert(ip: str, port: int, rollback: str, webu: bool, reboot_wait: float = 120.0,
+           reboot: bool = False, env_file: str | None = None) -> int:
+    warn_if_kept(ip, env_file)
     entry = load_rollback(rollback).get(ip)
     if not entry:
         print(f"{ip}: not in {rollback}", file=sys.stderr)
@@ -334,9 +392,12 @@ def revert(ip: str, port: int, rollback: str, webu: bool, reboot_wait: float = 1
         if now != entry["NETP"]:
             print(f"{ip}: NETP is {now!r} after revert, expected {entry['NETP']!r}", file=sys.stderr)
             return 1
-        at.reboot()
-    print(f"{ip}: restored NETP {entry['NETP']!r}" + (" and WEBU" if webu else "") + ", rebooting")
-    return 0 if confirm_restart(ip, port, reboot_wait) else 1
+        if reboot:
+            at.reboot()
+    print(f"{ip}: restored NETP {entry['NETP']!r}" + (" and WEBU" if webu else "")
+          + (", rebooting" if reboot else " (live; WEBU applies on the next natural restart)" if webu
+             else " (live, the module reconnects at once)"))
+    return 0 if not reboot or confirm_restart(ip, port, reboot_wait) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -351,27 +412,45 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--all", action="store_true", help="also list modules without a jowoiot/ topic")
     q = sub.add_parser("query", help="read the module settings (read-only)")
     q.add_argument("ip")
-    w = sub.add_parser("set-webu", help="change the web UI user/password and reboot")
+    w = sub.add_parser("set-webu", help="change the web UI user/password (applies on the next restart)")
     w.add_argument("ip")
     w.add_argument("user")
     w.add_argument("password")
+    w.add_argument("--reboot", action="store_true",
+                   help="also restart the module (AT+Z) and verify over HTTP. Not recommended: a restart of the "
+                        "Wi-Fi module alone leaves the inverter re-registering for 5-30 min and may restore NETP. "
+                        "Without it WEBU applies on the next natural restart (every evening); check it with check-webu")
+    w.add_argument("--no-reboot", action="store_true", help=argparse.SUPPRESS)  # kept for compatibility
+    c = sub.add_parser("check-webu", help="read-only: does the web UI accept user/password (200) or not (401)")
+    c.add_argument("ip")
+    c.add_argument("user")
+    c.add_argument("password")
     n = sub.add_parser("set-netp", help="point the module MQTT connection to host:port")
     n.add_argument("ip")
     n.add_argument("mqtt_port", type=int)
     n.add_argument("host")
-    n.add_argument("--reboot", action="store_true")
+    n.add_argument("--reboot", action="store_true",
+                   help="also send AT+Z. Not recommended: the new NETP already applies live, and restarting "
+                        "only the Wi-Fi module leaves the inverter in a registration loop (no readings for "
+                        "5-30 min) and its microcontroller may rewrite NETP back to the cloud")
     r = sub.add_parser("revert", help="restore NETP (and optionally WEBU) from the rollback file")
     r.add_argument("ip")
     r.add_argument("--webu", action="store_true")
-    for p in (w, n, r):
+    r.add_argument("--env", default=None,
+                   help=f"proxy .env to check KEEP_NETP in (default {SYSTEM_ENV} when it exists)")
+    r.add_argument("--reboot", action="store_true",
+                   help="also send AT+Z (not recommended, see set-netp --help)")
+    b = sub.add_parser("backup", help="record the module values in the rollback file (no write to the module)")
+    b.add_argument("ip")
+    for p in (w, n, r, b):
         p.add_argument("--rollback", default=None)
-    for p in (w, n):
+    for p in (w, n, b):
         p.add_argument("--original", default=None,
                        help='original NETP to record when the module already points at the proxy')
     args = ap.parse_args(argv)
     try:
         rollback = ""
-        if args.cmd in ("set-webu", "set-netp", "revert"):
+        if args.cmd in ("set-webu", "set-netp", "revert", "backup"):
             rollback = args.rollback or default_rollback_path()
         if args.cmd == "discover":
             print(json.dumps(discover(args.broadcast, args.port, args.timeout, args.all), indent=2))
@@ -379,13 +458,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "query":
             print(json.dumps(query_all(args.ip, args.port), indent=2))
             return 0
+        if args.cmd == "check-webu":
+            return check_webu(args.ip, args.user, args.password, args.http_port)
+        if args.cmd == "backup":
+            return backup(args.ip, args.port, rollback, args.original)
         if args.cmd == "set-webu":
             return set_webu(args.ip, args.user, args.password, args.port, args.http_port, rollback,
-                            args.reboot_wait, args.original)
+                            args.reboot_wait, args.original, args.reboot and not args.no_reboot)
         if args.cmd == "set-netp":
             return set_netp(args.ip, args.mqtt_port, args.host, args.port, rollback, args.reboot,
                             args.original, args.reboot_wait)
-        return revert(args.ip, args.port, rollback, args.webu, args.reboot_wait)
+        return revert(args.ip, args.port, rollback, args.webu, args.reboot_wait, args.reboot, args.env)
     except AtError as err:
         print(str(err), file=sys.stderr)
         return 1

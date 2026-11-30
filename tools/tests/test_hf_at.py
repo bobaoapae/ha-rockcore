@@ -164,7 +164,9 @@ def test_set_netp_with_rollback_and_revert(module, tmp_path):
     assert module.reboots == 1
     assert json.loads(rb.read_text())["127.0.0.1"]["NETP"] == "MQTT,1883,www.bra-mq.rc-ess.com"
     assert run(module, "revert", "127.0.0.1", "--rollback", str(rb)) == 0
-    assert module.settings["NETP"] == "MQTT,1883,www.bra-mq.rc-ess.com" and module.reboots == 2
+    assert module.settings["NETP"] == "MQTT,1883,www.bra-mq.rc-ess.com" and module.reboots == 1
+    assert run(module, "revert", "127.0.0.1", "--reboot", "--rollback", str(rb)) == 0
+    assert module.reboots == 2
 
 
 def test_revert_unknown_ip(module, tmp_path):
@@ -175,12 +177,79 @@ def test_revert_unknown_ip(module, tmp_path):
 def test_set_webu_verifies_over_http(module, web, tmp_path):
     rb = tmp_path / "rb.json"
     code = hf_at.main(["--port", str(module.port), "--http-port", str(web), "--reboot-wait", "8",
-                       "set-webu", "127.0.0.1", "admin", "joao0123@", "--rollback", str(rb)])
+                       "set-webu", "127.0.0.1", "admin", "joao0123@", "--reboot", "--rollback", str(rb)])
     assert code == 0
     assert module.settings["WEBU"] == "admin,joao0123@" and module.reboots == 1
     assert json.loads(rb.read_text())["127.0.0.1"]["WEBU"] == "admin,admin"
-    assert run(module, "revert", "127.0.0.1", "--webu", "--rollback", str(rb)) == 0
+    assert run(module, "revert", "127.0.0.1", "--webu", "--reboot", "--rollback", str(rb)) == 0
     assert module.settings["WEBU"] == "admin,admin"
+
+
+def test_set_webu_function_default_is_no_reboot():
+    import inspect
+    assert inspect.signature(hf_at.set_webu).parameters["reboot"].default is False
+
+
+def test_revert_warns_when_kept(module, tmp_path, capsys):
+    rb = tmp_path / "rb.json"
+    assert run(module, "set-netp", "127.0.0.1", "1884", "192.168.81.200", "--rollback", str(rb)) == 0
+    env = tmp_path / ".env"
+    env.write_text("LISTEN_PORT=1884\nKEEP_NETP=192.168.81.105,127.0.0.1\n")
+    capsys.readouterr()
+    assert run(module, "revert", "127.0.0.1", "--rollback", str(rb), "--env", str(env)) == 0
+    err = capsys.readouterr().err
+    assert "KEEP_NETP" in err and "point the module back" in err
+    env.write_text("KEEP_NETP=192.168.81.105\n")
+    assert run(module, "revert", "127.0.0.1", "--rollback", str(rb), "--env", str(env)) == 0
+    assert "KEEP_NETP" not in capsys.readouterr().err
+
+
+def test_revert_reads_system_env(module, tmp_path, capsys, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("KEEP_NETP=127.0.0.1\n")
+    monkeypatch.setattr(hf_at, "SYSTEM_ENV", str(env))
+    run(module, "revert", "127.0.0.1", "--rollback", str(tmp_path / "none.json"))
+    assert "KEEP_NETP" in capsys.readouterr().err
+
+
+def test_set_webu_no_reboot_then_check(module, web, tmp_path, capsys):
+    rb = tmp_path / "rb.json"
+    args = ["--port", str(module.port), "--http-port", str(web)]
+    assert hf_at.main([*args, "set-webu", "127.0.0.1", "admin", "joao0123@",
+                       "--rollback", str(rb)]) == 0
+    assert module.settings["WEBU"] == "admin,joao0123@"
+    time.sleep(1.0)
+    assert module.reboots == 0 and "AT+Z" not in module.log
+    assert "next natural restart" in capsys.readouterr().out
+    # Not active yet: the module still serves the old password.
+    assert hf_at.main([*args, "check-webu", "127.0.0.1", "admin", "joao0123@"]) == 1
+    assert hf_at.main([*args, "check-webu", "127.0.0.1", "admin", "admin"]) == 0
+    module.active_webu = module.settings["WEBU"]  # the natural restart happened
+    assert hf_at.main([*args, "check-webu", "127.0.0.1", "admin", "joao0123@"]) == 0
+    assert hf_at.main([*args, "check-webu", "127.0.0.1", "admin", "admin"]) == 1
+
+
+def test_check_webu_unreachable(tmp_path):
+    assert hf_at.main(["--http-port", "1", "check-webu", "127.0.0.1", "admin", "x"]) == 1
+
+
+def test_backup_only_reads(module, tmp_path):
+    rb = tmp_path / "rb.json"
+    assert run(module, "backup", "127.0.0.1", "--rollback", str(rb)) == 0
+    assert json.loads(rb.read_text())["127.0.0.1"]["NETP"] == "MQTT,1883,www.bra-mq.rc-ess.com"
+    assert module.writes() == []
+    module.settings["NETP"] = "MQTT,1884,192.168.81.200"
+    rb2 = tmp_path / "rb2.json"
+    assert run(module, "backup", "127.0.0.1", "--rollback", str(rb2)) == 1
+    assert run(module, "backup", "127.0.0.1", "--rollback", str(rb2),
+               "--original", "MQTT,1883,www.bra-mq.rc-ess.com") == 0
+    assert module.writes() == []
+
+
+def test_set_netp_reboot_help_warns(capsys):
+    with pytest.raises(SystemExit):
+        hf_at.main(["set-netp", "--help"])
+    assert "registration loop" in capsys.readouterr().out
 
 
 def test_set_webu_rejects_long_password(module, tmp_path):
@@ -192,7 +261,7 @@ def test_set_webu_rejects_long_password(module, tmp_path):
 def test_set_webu_detects_unverified(module, web, tmp_path, monkeypatch):
     monkeypatch.setattr(hf_at, "http_status", lambda url, u, p: 401)
     code = hf_at.main(["--port", str(module.port), "--http-port", str(web), "--reboot-wait", "4",
-                       "set-webu", "127.0.0.1", "admin", "joao0123@", "--rollback", str(tmp_path / "r.json")])
+                       "set-webu", "127.0.0.1", "admin", "joao0123@", "--reboot", "--rollback", str(tmp_path / "r.json")])
     assert code == 1
 
 
