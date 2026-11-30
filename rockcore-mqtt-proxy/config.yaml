@@ -1,6 +1,6 @@
 name: "Rockcore MQTT Proxy"
 description: "Relays Rockcore micro-inverter Wi-Fi modules to the cloud and mirrors their MQTT data to the local broker"
-version: "1.0.0"
+version: "1.1.0"
 slug: "rockcore_mqtt_proxy"
 url: "https://github.com/bobaoapae/ha-rockcore"
 arch:
@@ -26,6 +26,13 @@ options:
   mqtt_password: ""
   force_local: ""
   allowed_ips: ""
+  keep_netp: ""
+  keep_netp_host: ""
+  keep_netp_port: 0
+  keep_netp_interval: 60
+  keep_netp_stable: 180
+  keep_netp_probe: 10
+  keep_netp_confirm: 600
   log_level: "info"
 schema:
   listen_port: port
@@ -37,4 +44,11 @@ schema:
   mqtt_password: password?
   force_local: str?
   allowed_ips: str?
+  keep_netp: str?
+  keep_netp_host: str?
+  keep_netp_port: int(0,65535)
+  keep_netp_interval: int(10,3600)
+  keep_netp_stable: int(0,3600)
+  keep_netp_probe: int(1,600)
+  keep_netp_confirm: int(60,7200)
   log_level: list(debug|info|warning|error)

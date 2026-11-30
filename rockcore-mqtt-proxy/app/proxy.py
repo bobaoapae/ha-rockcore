@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from . import __version__
 from . import mqtt_codec as mc
+from .keeper import Keeper
 from .acks import build_acks, extract_json_objects
 from .mirror import Mirror
 
@@ -38,6 +39,14 @@ class Config:
     upstream_timeout: float = 5.0
     retry_interval: float = 600.0
     status_interval: float = 60.0
+    keep_netp: list[str] = field(default_factory=list)
+    keep_netp_host: str = ""
+    keep_netp_port: int = 0  # 0 = listen_port
+    keep_netp_interval: float = 60.0
+    keep_netp_stable: float = 180.0
+    keep_netp_probe: float = 10.0
+    keep_netp_confirm: float = 600.0
+    at_port: int = 48899
 
 
 def module_topics(client_id: str) -> tuple[str, str]:
@@ -110,11 +119,13 @@ class Proxy:
         self.server: asyncio.base_events.Server | None = None
         self._status_task: asyncio.Task | None = None
         self._mid = 0
+        self.keeper: Keeper | None = None
 
     async def start(self) -> None:
         self.server = await asyncio.start_server(self._handle, self.cfg.listen_host, self.cfg.listen_port)
         self.mirror.start()
         self._status_task = asyncio.create_task(self._status_loop())
+        self._start_keeper()
         _LOGGER.info("Listening on %s:%s, upstream %s:%s", self.cfg.listen_host, self.port,
                      self.cfg.upstream_host, self.cfg.upstream_port)
 
@@ -122,7 +133,35 @@ class Proxy:
     def port(self) -> int:
         return self.server.sockets[0].getsockname()[1] if self.server else self.cfg.listen_port
 
+    def _start_keeper(self) -> None:
+        cfg = self.cfg
+        if not cfg.keep_netp:
+            return
+        ips = []
+        for ip in cfg.keep_netp:
+            if cfg.allowed_ips and ip not in cfg.allowed_ips:
+                _LOGGER.error("keep_netp: %s is not in allowed_ips (its connections would be refused); ignored", ip)
+            else:
+                ips.append(ip)
+        if not ips:
+            return
+        if not cfg.keep_netp_host:
+            _LOGGER.error("keep_netp is set but keep_netp_host is empty: NETP keeper disabled")
+            return
+        try:
+            self.keeper = Keeper(ips, cfg.keep_netp_host, cfg.keep_netp_port or self.port,
+                                 lambda: [(s.ip, s.client_id) for s in self.sessions.values()],
+                                 cfg.keep_netp_interval, cfg.keep_netp_stable, cfg.at_port,
+                                 on_change=self.publish_status, probe=cfg.keep_netp_probe,
+                                 confirm=cfg.keep_netp_confirm)
+        except ValueError as err:
+            _LOGGER.error("%s: NETP keeper disabled", err)
+            return
+        self.keeper.start()
+
     async def stop(self) -> None:
+        if self.keeper:
+            await self.keeper.stop()
         if self._status_task:
             self._status_task.cancel()
         for s in list(self.sessions.values()):
@@ -142,6 +181,7 @@ class Proxy:
             "clients": {s.client_id: {"ip": s.ip, "mode": s.mode, "connected_since": iso(s.connected_since),
                                       "last_message": iso(s.last_message), "messages": s.messages}
                         for s in self.sessions.values()},
+            **({"keeper": self.keeper.status()} if self.keeper else {}),
         }
 
     def publish_status(self) -> None:

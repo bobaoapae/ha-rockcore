@@ -17,6 +17,24 @@ def _list(value: str) -> list[str]:
     return [x.strip() for x in value.replace(";", ",").split(",") if x.strip()]
 
 
+def _int(value: str, default: int) -> int:
+    """Empty = default; anything not an integer = -1, which the keeper rejects (keeper off, proxy on)."""
+    value = (value or "").strip()
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return -1
+
+
+def _num(value: str, default: float) -> float:
+    try:
+        return float(value) if (value or "").strip() else default
+    except ValueError:
+        return default
+
+
 def config_from_env(env: dict[str, str] | None = None) -> tuple[Config, dict]:
     """Build the proxy config and the mirror settings from the environment."""
     env = dict(os.environ if env is None else env)
@@ -28,6 +46,14 @@ def config_from_env(env: dict[str, str] | None = None) -> tuple[Config, dict]:
         allowed_ips=_list(env.get("ALLOWED_IPS", "")),
         upstream_timeout=float(env.get("UPSTREAM_TIMEOUT", "5")),
         retry_interval=float(env.get("RETRY_INTERVAL", "600")),
+        keep_netp=_list(env.get("KEEP_NETP", "")),
+        keep_netp_host=env.get("KEEP_NETP_HOST", "").strip(),
+        keep_netp_port=_int(env.get("KEEP_NETP_PORT", ""), 0),
+        keep_netp_interval=_num(env.get("KEEP_NETP_INTERVAL", ""), 60),
+        keep_netp_stable=_num(env.get("KEEP_NETP_STABLE", ""), 180),
+        keep_netp_probe=_num(env.get("KEEP_NETP_PROBE", ""), 10),
+        keep_netp_confirm=_num(env.get("KEEP_NETP_CONFIRM", ""), 600),
+        at_port=int(env.get("AT_PORT", "48899") or 48899),
     )
     mirror = {
         "host": env.get("MQTT_HOST", ""),
