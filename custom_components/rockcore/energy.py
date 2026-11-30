@@ -228,6 +228,10 @@ class EnergyAccumulator:
         self.plant_cloud_anchor: dict[str, bool] = {}
         #: Epoch seconds of the last local message of each inverter.
         self.last_seen: dict[str, float] = {}
+        #: Last value of every key of each inverter: org_id -> key -> [value, epoch s].
+        #: Restored on start so a reload or restart does not blank the readings
+        #: (p5 only arrives every ~10 min) while they are still within their max age.
+        self.last_values: dict[str, dict[str, list[Any]]] = {}
 
     # -- anchoring ---------------------------------------------------------
 
@@ -434,6 +438,7 @@ class EnergyAccumulator:
             "plants": {sid: plant.to_dict() for sid, plant in self.plants.items()},
             "plant_cloud_anchor": dict(self.plant_cloud_anchor),
             "last_seen": dict(self.last_seen),
+            "last_values": {org: dict(vals) for org, vals in self.last_values.items()},
         }
 
     @classmethod
@@ -456,6 +461,16 @@ class EnergyAccumulator:
             str(org_id): float(value)
             for org_id, value in (raw.get("last_seen") or {}).items()
             if isinstance(value, (int, float))
+        }
+        acc.last_values = {
+            str(org_id): {
+                str(key): [item[0], float(item[1])]
+                for key, item in (values or {}).items()
+                if isinstance(item, (list, tuple)) and len(item) == 2
+                and isinstance(item[1], (int, float))
+            }
+            for org_id, values in (raw.get("last_values") or {}).items()
+            if isinstance(values, dict)
         }
         return acc
 

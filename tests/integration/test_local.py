@@ -236,6 +236,34 @@ async def test_energy_kept_across_reload(
     assert float(state(hass, f"{ORG}_energy_total").state) == pytest.approx(824.36)
 
 
+async def test_readings_survive_reload(
+    hass: HomeAssistant, setup_local: MockConfigEntry, freezer: FrozenDateTimeFactory
+) -> None:
+    # p5 arrives only every ~10 min: a reload or restart must not blank the AC
+    # power (and the plant sum) until the next one.
+    async_fire_mqtt_message(hass, TOPIC, _doc(LIVE))
+    async_fire_mqtt_message(hass, TOPIC, energy_doc(809588))
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(minutes=1))
+
+    assert await hass.config_entries.async_reload(setup_local.entry_id)
+    await hass.async_block_till_done()
+    assert float(state(hass, f"{ORG}_power").state) == 88
+    assert float(state(hass, f"{STATION_ID}_power").state) == 88
+    assert float(state(hass, f"{ORG}_pv1_power").state) == 29
+
+    # Restored readings keep their real age: past their max age they go stale.
+    freezer.tick(timedelta(minutes=4))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert state(hass, f"{ORG}_pv1_voltage").state == STATE_UNAVAILABLE
+    assert float(state(hass, f"{ORG}_power").state) == 88
+    freezer.tick(timedelta(minutes=20))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert state(hass, f"{ORG}_power").state != "88.0"
+
+
 async def test_starts_from_cache_without_cloud(
     hass: HomeAssistant, setup_local: MockConfigEntry, cloud: Any
 ) -> None:

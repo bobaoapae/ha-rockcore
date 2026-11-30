@@ -103,6 +103,7 @@ class LocalHub:
             inv.org_id: InverterState(info=inv, firmware=inv.firmware)
             for inv in roster.inverters()
         }
+        self._restore_values()
         self._by_client_id = {inv.client_id: inv.org_id for inv in roster.inverters()}
         self._listeners: list[HubListener] = []
         self._unsubs: list[CALLBACK_TYPE] = []
@@ -250,14 +251,29 @@ class LocalHub:
         self._save_energy()
         self._notify(org_id)
 
+    def _restore_values(self) -> None:
+        """Bring back the readings saved before a reload or restart, with their age."""
+        for org_id, values in self.energy.last_values.items():
+            state = self.inverters.get(org_id)
+            if state is None:
+                continue
+            for key, (value, when) in values.items():
+                state.values[key] = (value, dt_util.utc_from_timestamp(when))
+            seen = self.energy.last_seen.get(org_id)
+            if seen is not None:
+                state.last_message = dt_util.utc_from_timestamp(seen)
+
     @callback
     def handle_values(self, org_id: str, values: dict[str, Any]) -> None:
         """Store one decoded document of an inverter."""
         state = self.inverters[org_id]
         received = dt_util.utcnow()
         kind = classify(values)
+        saved = self.energy.last_values.setdefault(org_id, {})
         for key, value in values.items():
             state.values[key] = (value, received)
+            if isinstance(value, (int, float, str)) and not isinstance(value, bool):
+                saved[key] = [value, received.timestamp()]
         state.last_message = received
         state.messages += 1
         if kind != KIND_UNKNOWN:
