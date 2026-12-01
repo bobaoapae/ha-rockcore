@@ -83,7 +83,9 @@ A module only reaches the proxy if its MQTT target (`AT+NETP`) or the address it
 - `AT+Z` (restarting only the Wi-Fi module while the inverter is on) leaves the inverter in a registration loop: the module publishes only the `g1..g8` message every ~5 s, the cloud answers `register` each time, no readings (`pa1..`, `p5`/`p6`) for 5-30 min, until the cloud closes the connection. In that state NETP went back to `MQTT,1883,www.bra-mq.rc-ess.com` by itself: the inverter's microcontroller talks AT to the module over the UART (TMODE=cmd, hence the `HF42B6AT+SEND=` noise) and rewrites the configuration whenever it re-initialises the module. **Never send `AT+Z` automatically**, and expect NETP to fall back at any restart (the module powers down with the panels every dusk and dawn).
 - An `AT+Q` right after `AT+Z` cancels the restart.
 - `AT+SMTLK` puts the module in SmartLink mode and it disappears from Wi-Fi for 5 min to 2 h. Never send AT commands outside an explicit list.
-- `AT+WEBU` only applies after a restart; a natural one happens every day.
+- `AT+WEBU` is stored, but after the inverter's own power-up initialisation the web UI asks for **no credentials at all** (measured on 7 modules, 2026-12-01; it was already so before any change). Only an `AT+Z` restart made it enforce the password, which is not usable (see above). The page shows the Wi-Fi password, so restrict TCP 80 to the modules at the router if you can.
+- Confirmed on 2026-11-30/12-01 across a dusk and a dawn: the inverter rewrites NETP to the cloud hostname at every power-up and in the restarts at dusk. With a DNS rewrite the modules land on the proxy immediately; with the keeper alone they reach it about 3-4 min after each power-up (one write per module per morning).
+- Local and cloud energy agree over days. Each side may skip one ~10 min `p6` step at a reconnection boundary (the integration when switching sources, the cloud after the dawn power-up), so a single day can differ by ~0.1 kWh per inverter (about 1 %); an integral of the 30 s DC power matched the local count within the inverter efficiency.
 - The host Mosquitto publishes `0.0.0.0:1883` (Docker userland proxy), so the proxy cannot listen on 1883 of the host IP (hence `--listen-ip`).
 
 ## Module tool: `tools/hf_at.py`
@@ -109,6 +111,8 @@ To undo by hand: `AT+NETP=MQTT,1883,www.bra-mq.rc-ess.com` (`hf_at.py revert`).
 ---
 
 ## Português (Brasil)
+
+> **Medido em 30/11–01/12/2026:** o inversor regrava o NETP para a nuvem a cada religamento (amanhecer e reinícios do anoitecer); com DNS o módulo cai no proxy na hora, só com o keeper uns 3–4 min depois. A web UI do módulo não pede senha depois do religamento natural, mesmo com `AT+WEBU` gravado: se puder, bloqueie a porta 80 dos módulos no roteador. Local e nuvem batem ao longo dos dias; num dia isolado podem diferir ~0,1 kWh por inversor (cada lado pode pular um degrau de `p6` numa reconexão).
 
 Proxy que repassa os módulos Wi-Fi (HF-LPT270) dos microinversores Rockcore RC8021 para a nuvem da Rockcore e espelha o MQTT deles no broker local. O Home Assistant lê os inversores pela rede local e o app RC-C continua funcionando.
 
